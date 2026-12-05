@@ -5,10 +5,13 @@ node_modules/
 .deepseek-brain/
 dsh-deepseek-brain-preset/
 .dshv/
-tools/
+# 0.2.1 修复：原 `tools/` 通配把 src/tools/ 源码一起忽略，导致 0.2.0 无法从源码重建。
+# 只忽略仓库根目录的开发辅助 tools/，保留 src/tools/。
+/tools/
 
-# 设计文档 / 开发史（保留在作者本地，不随仓库发布）
-docs/
+# 设计文档 / 开发史（保留在作者本地，不随仓库发布）；docs/DETAIL.md 是插件详情页，需入库
+/docs/*
+!/docs/DETAIL.md
 
 # Python
 **/__pycache__/

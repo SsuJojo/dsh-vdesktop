@@ -29,6 +29,7 @@ export class FrameServer {
     private supervisor: SidecarSupervisor,
     private webOrigin: string,
     private frameDir: string,
+    private bindHost: string,
     private log: (msg: string) => void,
   ) {}
 
@@ -42,13 +43,14 @@ export class FrameServer {
     // 帧目录启动时建一次，不每请求建（大脑裁决）
     await mkdir(frameDir, { recursive: true });
 
+    const bindHost = opts.cfg.bindHost || '127.0.0.1';
     const fs = new FrameServer(null as unknown as http.Server, opts.supervisor,
-      opts.cfg.webOrigin, frameDir, opts.log);
+      opts.cfg.webOrigin, frameDir, bindHost, opts.log);
     let lastErr: unknown = null;
     for (let port = base; port <= max; port++) {
       try {
         fs.server = await fs.listenOne(port);
-        opts.log(`[dsh-vdesktop] frame server listening on 0.0.0.0:${port} (all interfaces, follows dsh bind)`);
+        opts.log(`[dsh-vdesktop] frame server listening on ${bindHost}:${port}`);
         return fs;
       } catch (e) {
         lastErr = e;
@@ -90,7 +92,9 @@ export class FrameServer {
           reject(e);
         }
       });
-      server.listen(port); // 跟随 dsh 的绑定（0.0.0.0），绑全接口（IPv6 dual-stack）
+      // 0.2.1：默认只绑 127.0.0.1，避免同网段任意访问虚拟桌面画面/输入面。
+      // 需要 LAN 访问时显式配置 bindHost: '0.0.0.0'。
+      server.listen(port, this.bindHost); // 不写 host = 0.0.0.0 全接口（旧行为）
       server.once('listening', () => resolve(server));
     });
   }
@@ -115,12 +119,15 @@ export class FrameServer {
 
   private corsHeaders(origin: string | undefined): Record<string, string> {
     const h: Record<string, string> = {};
-    // LAN 化：跟随 dsh 的 token 门作为唯一鉴权；CORS 反射任意 http(s) origin。
-    // 旧行为精确匹配 webOrigin，LAN origin=http://<lan-ip>:3080 会被浏览器拦。
+    // 0.2.1：bindHost 默认 127.0.0.1（本机回环），CORS 反射任意 http(s) origin
+    // 以便 DSH Web GUI 的任意端口（含 LAN IP）都能取帧；跨网段访问由 bindHost 控制。
+    // 若配置了精确 webOrigin（非 '*'），则只放行该源。
     if (origin && (origin.startsWith('http://') || origin.startsWith('https://'))) {
-      h['Access-Control-Allow-Origin'] = origin;
-      h['Vary'] = 'Origin';
-      h['Access-Control-Expose-Headers'] = FrameServer.EXPOSE_HEADERS;
+      if (this.webOrigin === '*' || this.webOrigin === origin) {
+        h['Access-Control-Allow-Origin'] = origin;
+        h['Vary'] = 'Origin';
+        h['Access-Control-Expose-Headers'] = FrameServer.EXPOSE_HEADERS;
+      }
     }
     return h;
   }

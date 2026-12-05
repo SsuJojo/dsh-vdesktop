@@ -8,7 +8,7 @@
  */
 import { VDesktopPanel } from './VDesktopPanel.js';
 
-const FRAME_PORTS: number[] = Array.from({ length: 10 }, (_, i) => 8790 + i);
+const FRAME_PORTS: number[] = Array.from({ length: 20 }, (_, i) => 8790 + i);
 
 interface FrameInfo {
   port: number;

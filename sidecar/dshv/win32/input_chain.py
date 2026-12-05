@@ -81,13 +81,31 @@ def read_text(hwnd) -> str:
     if not hwnd:
         return ""
     n = user32.GetWindowTextLengthW(hwnd)
-    if n <= 0:
-        buf = ctypes.create_unicode_buffer(1)
-        user32.GetWindowTextW(hwnd, buf, 1)
-        return buf.value
-    buf = ctypes.create_unicode_buffer(n + 1)
-    user32.GetWindowTextW(hwnd, buf, n + 1)
-    return buf.value
+    if n > 0:
+        buf = ctypes.create_unicode_buffer(n + 1)
+        user32.GetWindowTextW(hwnd, buf, n + 1)
+        if buf.value:
+            return buf.value
+    # 0.2.1：跨进程 RichEdit/Win11 Notepad 的 GetWindowTextW 返回空，
+    # 用 SendMessageTimeoutW(WM_GETTEXT) 兜底（带超时，不阻塞冻结桌面）。
+    try:
+        WM_GETTEXT = 0x000D
+        SMTO_ABORTIFHUNG = 0x0002
+        user32.SendMessageTimeoutW.argtypes = [
+            HWND, UINT, WPARAM, ctypes.c_wchar_p, UINT, UINT,
+            ctypes.POINTER(ctypes.c_size_t),
+        ]
+        user32.SendMessageTimeoutW.restype = ctypes.c_void_p
+        buf = ctypes.create_unicode_buffer(65536)
+        result = ctypes.c_size_t(0)
+        ret = user32.SendMessageTimeoutW(
+            hwnd, WM_GETTEXT, 65536, buf, SMTO_ABORTIFHUNG, 1500,
+            ctypes.byref(result))
+        if ret and buf.value:
+            return buf.value
+    except Exception:
+        pass
+    return ""
 
 def _class_name(hwnd) -> str:
     buf = ctypes.create_unicode_buffer(256)
@@ -114,10 +132,26 @@ def find_child_windows(hwnd_top) -> list:
     user32.EnumChildWindows(hwnd_top, _cb, 0)
     return out
 
+# 0.2.1：Win11 Notepad 的输入控件是 NotepadTextBox / RichEditD2DPT，
+# 不是经典 Edit。经典 Edit/RichEdit 一起识别，否则 vdesk_type 写不进文本。
+_TEXT_CHILD_CLASSES = {
+    "Edit", "RichEdit", "RichEdit20W", "RichEdit20A", "RichEdit50W",
+    "RichEditD2DPT", "NotepadTextBox", "TextBox", "TMemo",
+}
+
+
+def _is_text_child(cls: str) -> bool:
+    if cls in _TEXT_CHILD_CLASSES:
+        return True
+    # RichEdit 各种带版本号后缀的变体
+    return cls.startswith("RichEdit")
+
+
 def find_edit_child_fast(hwnd_top):
-    """冻结桌面安全的 Edit 子窗查找：只走 GetClassNameW/IsWindowVisible
+    """冻结桌面安全的文本子窗查找：只走 GetClassNameW/IsWindowVisible
     （内核态，不发跨线程消息）；不做 GetWindowTextW/GetWindowRect。
-    返回首个可见 Edit 的 hwnd，无则 None。
+    返回首个可见文本子窗的 hwnd，无则 None。
+    0.2.1：扩展识别 RichEditD2DPT / NotepadTextBox（Win11 记事本）。
     """
     out = []
 
@@ -129,7 +163,7 @@ def find_edit_child_fast(hwnd_top):
 
     user32.EnumChildWindows(hwnd_top, _cb, 0)
     for h, cls, vis in out:
-        if cls == "Edit" and vis:
+        if _is_text_child(cls) and vis:
             return h
     return None
 
@@ -429,6 +463,40 @@ def set_text(hwnd_target, text: str) -> dict:
     rb = read_text(hwnd_target)
     return {"ok": bool(ret) and (text in rb), "sent": text,
             "readback": rb, "winerror": winerror, "method": "setwindowtext"}
+
+
+# 0.2.1：跨进程 WM_SETTEXT + SendMessageTimeout，避免冻结桌面窗线程无响应时
+# SendMessage 永久阻塞（save.file / type 卡死的根因）。对 Win11 Notepad 的
+# RichEditD2DPT / NotepadTextBox 有效（SetWindowTextW 对 RichEdit 不生效）。
+WM_SETTEXT = 0x000C
+SMTO_ABORTIFHUNG = 0x0002
+
+
+def set_text_timeout(hwnd_target, text: str, timeout_ms: int = 3000) -> dict:
+    """用 SendMessageTimeoutW 跨进程发 WM_SETTEXT，带 readback。
+
+    返回 {ok, sent, readback, winerror, method}；ok = 消息成功送达且读回一致。
+    """
+    if not hwnd_target:
+        return {"ok": False, "sent": text, "readback": "",
+                "winerror": None, "note": "no target hwnd"}
+    user32.SendMessageTimeoutW.argtypes = [
+        HWND, UINT, WPARAM, ctypes.c_wchar_p, UINT, UINT, ctypes.POINTER(ctypes.c_size_t),
+    ]
+    user32.SendMessageTimeoutW.restype = ctypes.c_void_p
+    result = ctypes.c_size_t(0)
+    try:
+        ret = user32.SendMessageTimeoutW(
+            hwnd_target, WM_SETTEXT, 0, text,
+            SMTO_ABORTIFHUNG, timeout_ms, ctypes.byref(result))
+    except Exception as e:
+        return {"ok": False, "sent": text, "readback": "",
+                "winerror": None, "note": "exception: %r" % (e,), "method": "wm_settext"}
+    time.sleep(0.05)
+    rb = read_text(hwnd_target)
+    winerror = kernel32.GetLastError()
+    return {"ok": bool(ret) and (text in rb), "sent": text,
+            "readback": rb, "winerror": winerror, "method": "wm_settext"}
 
 
 def mouse_chain(action, x, y, hwnd_top=None, hwnd_target=None,

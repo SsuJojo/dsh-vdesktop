@@ -1,0 +1,12 @@
+{
+  "meta": {
+    "title": "Virtual desktop",
+    "description": "Run GUI apps on an isolated Win32 virtual desktop; the agent drives them through 12 vdesk_* tools while the web panel shows a live view you can take over.",
+    "detail": "docs/DETAIL.md"
+  },
+  "toggle": "Virtual desktop",
+  "open": "Open virtual desktop window",
+  "close": "Close",
+  "refresh": "Refresh desktop list",
+  "noDesktop": "(no virtual desktop; create one via vdesk_desktop_create)"
+}

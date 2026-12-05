@@ -1,25 +1,39 @@
 {
   "name": "dsh-vdesktop",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "main": "lib/index.js",
   "exports": {
     ".": "./lib/index.js",
-    "./client": "./lib/client.js"
+    "./client": "./lib/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
   },
+  "files": [
+    "lib",
+    "sidecar",
+    "src",
+    "scripts",
+    "docs",
+    "locale",
+    "icon.svg",
+    "cordis.patch.yml",
+    "esbuild.config.mjs",
+    "tsconfig.json",
+    "package.json",
+    "README.md"
+  ],
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
     },
     "client": {
       "platform": "web"
-    },
-    "inject": ["computerUse", "tools"]
+    }
   },
   "scripts": {
-    "build": "node scripts/build-ts.mjs",
-    "dev-link": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/dev-link.ps1"
+    "build": "node scripts/build-ts.mjs"
   },
   "dependencies": {
     "esbuild": "^0.23.0"

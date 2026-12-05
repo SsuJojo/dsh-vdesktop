@@ -1,8 +1,15 @@
 - insert:
     - id: vdesktop
       name: dsh-vdesktop
+      # 0.2.1：cordis loader 只读 patch row 的 inject；0.2.0 仅在 package.json
+      # 声明 inject 导致激活失败 "cannot get property tools without inject"。
+      inject: [tools]
       config:
         sidecarPath: python
         sidecarArgs: ['-m', 'dshv', '--rpc', 'stdio']
-        sidecarCwd: 'D:\Project\dsh-virtaul-computer\sidecar'
+        sidecarCwd: 'C:\Users\SsuJo_\Documents\GitHub\dsh-vdesktop\sidecar'
         callTimeoutMs: 60000
+        framePort: 8790
+        framePortMax: 8809
+        webOrigin: '*'
+        bindHost: '127.0.0.1'

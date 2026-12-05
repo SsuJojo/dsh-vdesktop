@@ -64,7 +64,7 @@
    npm run build        # esbuild → lib/（可选，lib/ 已入库）
    ```
 
-2. 在 DSH 的 **web profile** 中安装插件（以 `C:\Users\<你>\.dsh\profiles\web` 为例）：
+2. 在 DSH 的 profile 中安装插件（desktop 或 web profile 均可）：
 
    - 在该 profile 的 `package.json` 的 `dependencies` 里加一行指向本仓库的 `link:` 依赖；
    - 在 profile 配置中把 `dsh-vdesktop` 加入 `dsh.profile.bundles`；
@@ -72,7 +72,12 @@
 
    链接安装的写法示例：`"dsh-vdesktop": "link:<本仓库绝对路径>"`。
 
-3. **确认 sidecar 工作目录**：插件以 `python -m dshv --rpc stdio` 拉起 sidecar，工作目录由 `sidecarCwd` 决定。仓库自带的 `cordis.patch.yml` 与 `src/config.ts` 中的默认值是作者的本地路径（`D:\Project\dsh-virtaul-computer\sidecar`），安装时请改成 **`<本仓库路径>\sidecar`**（绝对路径）。
+3. **确认 sidecar 工作目录**：插件以 `python -m dshv --rpc stdio` 拉起 sidecar，
+   工作目录由 `sidecarCwd` 决定。0.2.1 起默认值会从包目录自动解析到 `<本仓库>/sidecar`，
+   通常无需手改；`cordis.patch.yml` 里的示例路径按本机情况调整即可。
+
+   注意：0.2.0 的 `cordis.patch.yml` 必须显式加 `inject: [tools]`，否则插件激活报
+   `cannot get property "tools" without inject`；0.2.1 已内置。
 
 4. **安装后自检**（DSH 重启、插件加载后，任选其一）：
 
@@ -95,18 +100,18 @@
 
 | 工具 | 用途 |
 | --- | --- |
-| `vdesk_desktop_create` | 创建虚拟桌面并启动一个 GUI 应用（返回桌面句柄 / PID / 顶层 HWND） |
-| `vdesk_desktop_close` | 关闭虚拟桌面并终止其上的进程 |
+| `vdesk_desktop_create` | 创建虚拟桌面并启动一个 GUI 应用（参数 `name`、`exe`，可选 `args`；返回桌面句柄 / PID / 顶层 HWND） |
+| `vdesk_desktop_close` | 关闭虚拟桌面并终止其上的进程（参数 `name`） |
 | `vdesk_desktop_list` | 列出所有 `dshv-*` 虚拟桌面 |
 | `vdesk_orphan_sweep` | 清理孤儿虚拟桌面 |
-| `vdesk_screenshot` | 整桌截图落盘（jpg/png，可选质量） |
-| `vdesk_zoom` | 指定区域 1x–4x 放大截图 |
+| `vdesk_screenshot` | 整桌截图落盘（参数 `desktop`、`out`，可选 `fmt`/`quality`/`channel`；默认 channel=desktop） |
+| `vdesk_zoom` | 指定区域 1x–4x 放大截图（参数 `desktop`、`out`、`region`） |
 | `vdesk_click` | 单点（left/right，客户区坐标） |
 | `vdesk_mouse` | move / click / double_click / right_click / middle_click / drag / scroll |
 | `vdesk_keyboard` | type / press / hotkey（支持中文、emoji 与组合键） |
-| `vdesk_type` | 向目标窗口写入整段文本 |
-| `vdesk_read_text` | 读取目标窗口文本（优先 Edit 子窗） |
-| `vdesk_save_file` | 把窗口文本保存到文件 |
+| `vdesk_type` | 向目标窗口写入整段文本（可选 `hwnd` 指定文本子窗） |
+| `vdesk_read_text` | 读取目标窗口文本（优先 Edit/RichEdit 子窗；可选 `hwnd`） |
+| `vdesk_save_file` | 把窗口文本保存到文件（可选 `hwnd`） |
 
 ## 行为细节与已知限制
 
@@ -114,8 +119,21 @@
 - **launch 是异步的**：`/vdesk/launch` 立即返回 `pid`（`windowReady` 恒为 `false`），目标窗口稍后才出现，请**按 pid 匹配**顶层窗口。
 - **开始菜单**为最佳努力：任务栏"开始"按钮触发 `taskbar/start` 动作，完整开始菜单操作需要真实输入通道，暂未实现。
 - **光标**由 sidecar 自维护"最后已知位置"并在每帧点击后同步（任务栏 / 标题栏按钮 / 客户区三条路径都会跟随）。
-- **端口**：frameServer 从 8790 起探测，冲突时 +1 直到 8799 上限；CORS 精确白名单默认 `http://127.0.0.1:3080`（DSH Web GUI）。
+- **端口**：frameServer 从 8790 起探测到 8809（0.2.1 扩展，兼容本机 8790-8792 被占用）；
+  默认绑 `127.0.0.1`（安全），需要 LAN 访问时配置 `bindHost: '0.0.0.0'`；
+  CORS 默认反射任意 http(s) origin 以兼容 DSH Web GUI 任意端口。
 - **DPI**：在 100% 缩放的 1920×1080 桌面实测（帧 1280×720 ← 源 1920×1080 线性映射）；其他缩放比未系统验证。
+
+## 0.2.1 修复记录
+
+- 补回 0.2.0 漏入库的 `src/tools/index.ts`（此前无法从源码重建）。
+- 修复 `src/config.ts` 的 Windows 路径转义 bug（单反斜杠被 TS 当转义）。
+- 修复 RPC stdout 中文乱码（Windows GBK → 显式 UTF-8）。
+- 文本输入支持 Win11 Notepad 的 `RichEditD2DPT` / `NotepadTextBox` 子窗；`vdesk_type`/`read_text`/`save_file` 支持显式 `hwnd`。
+- 修复截图黑帧：`_cold_capture` 缺 `full_desktop` 参数导致 NameError 被吞；新增 display 通道降级。
+- `save.file` 移入输入 worker（避免主线程冻结阻塞）；扩展超时。
+- frameServer 默认绑 `127.0.0.1`，端口探测上限扩到 8809。
+- 补 plugin 元数据（locale/icon/detail）。
 
 ## 开发
 

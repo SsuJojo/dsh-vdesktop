@@ -1,0 +1,12 @@
+{
+  "meta": {
+    "title": "虚拟桌面",
+    "description": "在隔离的 Win32 虚拟桌面中运行 GUI 应用，Agent 可通过 12 个 vdesk_* 工具操作，Web 面板可实时观看并接管。",
+    "detail": "docs/DETAIL.md"
+  },
+  "toggle": "虚拟桌面",
+  "open": "打开虚拟桌面窗口",
+  "close": "关闭",
+  "refresh": "刷新桌面列表",
+  "noDesktop": "（无虚拟桌面，可先用 vdesk_desktop_create 创建）"
+}

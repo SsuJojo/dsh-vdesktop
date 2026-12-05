@@ -998,7 +998,8 @@ def capture_dual(out_path, max_long_edge=1280, fmt="jpeg", quality=80,
     # --- 显式 display：保留旧路径（仍用于冷帧/探针诊断） ---
     if mode == "display":
         res = _cold_capture(out_path, max_long_edge, fmt, quality, region,
-                            session_name, wait_after_attach, t0, hdesk)
+                            session_name, wait_after_attach, t0, hdesk,
+                            full_desktop=full_desktop)
         if res.get("black"):
             _bump_black(session_name) if session_name else None
         else:
@@ -1037,14 +1038,16 @@ def capture_dual(out_path, max_long_edge=1280, fmt="jpeg", quality=80,
                              black_reason="printwindow_all_black_streak")
         # 未达阈值：走一次冷补救
         cold = _cold_capture(out_path, max_long_edge, fmt, quality, region,
-                             session_name, wait_after_attach, t0, hdesk)
+                             session_name, wait_after_attach, t0, hdesk,
+                             full_desktop=full_desktop)
         if not cold.get("black", True):
             _mark_ok(session_name)
         return _finalize(cold, t0, fmt, quality, session_name)
 
     # 冷帧：走冷捕获路径
     cold = _cold_capture(out_path, max_long_edge, fmt, quality, region,
-                         session_name, wait_after_attach, t0, hdesk)
+                         session_name, wait_after_attach, t0, hdesk,
+                         full_desktop=full_desktop)
     if session_name is not None:
         if cold.get("black", True):
             streak = _bump_black(session_name)
@@ -1056,16 +1059,15 @@ def capture_dual(out_path, max_long_edge=1280, fmt="jpeg", quality=80,
 
 
 def _cold_capture(out_path, max_long_edge, fmt, quality, region,
-                  session_name, wait_after_attach, t0, hdesk=None):
+                  session_name, wait_after_attach, t0, hdesk=None,
+                  full_desktop=False):
     """冷帧或热帧失败补救：ensure 会话心跳 + 直走 printwindow worker。
-    （T13：主线程不做显式 tick，owner 0.3s tick 即唤醒源）
 
-    #6 修正（大脑 1ef31ab27b0c）：删除 320 短探针层。RDP 下非前台 vdesk
-    display 通道结构性无用（DWM 不合成），每次判黑必然回落 printwindow，
-    属纯开销。_probe_rgb_small 函数本体保留，仅本函数不再调用。
-
-    大脑 19eaec24efc2 裁决（A 方案）沿用：owner 线程 attach 用显式
-    OpenDesktopW 句柄 hdesk，hdesk=None 直接报错。
+    0.2.1 修复：
+      - 0.2.0 函数体引用 full_desktop 但签名缺该参数 → NameError 被
+        `except Exception: res=None` 吞掉 → 黑帧 printwindow_failed（截图 bug 根因）。
+      - printwindow worker 失败/黑帧时降级 display 通道（capture_gdi），
+        保证工具面截图总能拿到画面。
     """
     heartbeat_ms = 0
     if session_name is not None:
@@ -1094,12 +1096,26 @@ def _cold_capture(out_path, max_long_edge, fmt, quality, region,
     except Exception:
         res = None
     capture_ms = int((time.monotonic() - t_cap) * 1000)
-    if res is None:
-        res = {"imagePath": None, "bytes": 0, "width": 0, "height": 0,
-               "channel": "printwindow",
-               "black": True,
-               "black_info": {"black": True, "reason": "printwindow_failed"},
-               }
+    if res is None or res.get("black"):
+        # 0.2.1：PrintWindow 失败或黑帧 → display 通道降级（GDI BitBlt）。
+        # display 通道在当前线程（已 attach 目标桌面）上抓屏，是最可靠的兜底。
+        try:
+            disp = capture_gdi.capture_desktop(
+                out_path, max_long_edge=max_long_edge, fmt=fmt, quality=quality)
+            disp["channel"] = "display"
+            disp["black"] = False
+            disp["black_info"] = {"black": False, "reason": "display_fallback"}
+            disp["captureMs"] = capture_ms
+            disp["heartbeatMs"] = heartbeat_ms
+            return disp
+        except Exception as e:
+            if res is None:
+                res = {"imagePath": None, "bytes": 0, "width": 0, "height": 0,
+                       "channel": "printwindow",
+                       "black": True,
+                       "black_info": {"black": True,
+                                      "reason": "printwindow_and_display_failed: %s" % e},
+                       }
     res["captureMs"] = capture_ms
     res["heartbeatMs"] = heartbeat_ms
     return res

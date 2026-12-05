@@ -142,7 +142,16 @@ def _class_name(hwnd) -> str:
 
 
 def _send(obj: dict) -> None:
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    # 0.2.1：Windows 下 sys.stdout 默认 GBK，ensure_ascii=False 写中文会
+    # 变成 GBK 字节，Node 侧按 UTF-8 解码 → \ufffd 乱码。
+    # 改为显式 UTF-8 写 buffer，保证跨进程 JSON 中文/emoji 无损。
+    data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+    try:
+        buf = sys.stdout.buffer
+    except AttributeError:
+        sys.stdout.write(data.decode("utf-8"))
+    else:
+        buf.write(data)
     sys.stdout.flush()
 
 
@@ -210,7 +219,7 @@ def _pick_top_and_target(hdesk):
     target = None
     if top:
         for c in ic.find_child_windows(top):
-            if c["class"] == "Edit" and c.get("visible"):
+            if ic._is_text_child(c["class"]) and c.get("visible"):
                 target = c["hwnd"]
                 break
     return top, target
@@ -886,24 +895,40 @@ def handle_capture_shot(params):
 
 def _exec_type(hdesk, params):
     """DB-007 段B：原 handle_input_type 函数体（纯执行，无 attach）。
-    worker 线程已 set_thread_desktop(hdesk)。"""
+    worker 线程已 set_thread_desktop(hdesk)。
+    0.2.1：支持显式 hwnd；优先 WM_SETTEXT 到文本子窗（Win11 Notepad 的
+    RichEditD2DPT / NotepadTextBox），失败再降级 type_chain。"""
     text = params.get("text")
     if not text:
         return {"ok": False, "error": "empty text"}
-    # 冻结桌面安全：快路径选窗（GetWindowTextW 会阻塞，由 worker 超时兜底）
-    top, target = _wait_for_target_fast(hdesk)
-    if target and top and target != top:
-        try:
-            if _class_name(target) == "Edit":
+    explicit = params.get("hwnd")
+    if explicit:
+        top, target = int(explicit), int(explicit)
+    else:
+        top, target = _wait_for_target_fast(hdesk)
+    # 快路径：目标为文本子窗（含 RichEdit）→ WM_SETTEXT 直塞
+    if target and top:
+        cls = _class_name(target)
+        if ic._is_text_child(cls) or explicit:
+            try:
+                r = ic.set_text_timeout(target, text)
+                if r.get("ok"):
+                    return {"ok": True, "readback": r.get("readback"),
+                            "method": r.get("method"), "hwnd": int(target)}
+            except Exception:
+                pass
+        elif top and target and cls == "Edit":
+            try:
                 r = ic.set_text(target, text)
                 if r.get("ok"):
                     return {"ok": True, "readback": r.get("readback"),
-                            "method": "setwindowtext"}
-        except Exception:
-            pass
+                            "method": "setwindowtext", "hwnd": int(target)}
+            except Exception:
+                pass
     r = ic.type_chain(text, hwnd_top=top, hwnd_target=target)
     return {"ok": bool(r.get("landed")), "readback": r.get("readback"),
-            "method": r.get("method")}
+            "method": r.get("method"), "levels": r.get("levels"),
+            "hwnd": int(target) if target else None}
 
 
 def handle_input_type(params):
@@ -953,7 +978,13 @@ def handle_input_click(params):
 
 
 def _exec_read_text(hdesk, params):
-    """DB-007 段B：原 handle_input_read_text 函数体（纯执行，无 attach）。"""
+    """DB-007 段B：原 handle_input_read_text 函数体（纯执行，无 attach）。
+    0.2.1：支持显式 hwnd。"""
+    explicit = params.get("hwnd")
+    if explicit:
+        hwnd = int(explicit)
+        return {"ok": True, "text": ic.read_text(hwnd),
+                "source": "explicit_hwnd", "hwnd": hwnd}
     top, target = _wait_for_target_fast(hdesk)
     if not top:
         return {"ok": False, "text": "", "source": "no_window"}
@@ -1374,19 +1405,38 @@ def handle_desktop_sweep(params):
     return {"swept": swept, "remainingCount": len(remaining), "killErrors": kill_errors}
 
 
-def handle_save_file(params):
-    desktop_name = _require(params, "desktop")
-    path = _require(params, "path")
-    hdesk = _open_or_get(desktop_name)
-    win_desktop.set_thread_desktop(hdesk)
-    top, target = _wait_for_target(hdesk)
-    if not target and not top:
-        raise RuntimeError("no top window on desktop " + str(desktop_name))
-    text = ic.read_text(target or top)
+def _exec_save_file(hdesk, params):
+    """0.2.1：save 主体移入输入 worker，避免主线程 _wait_for_target 冻结阻塞。"""
+    path = params.get("path")
+    explicit = params.get("hwnd")
+    if explicit:
+        hwnd = int(explicit)
+        text = ic.read_text(hwnd)
+        src = "explicit_hwnd"
+    else:
+        top, target = _wait_for_target_fast(hdesk)
+        if not top:
+            raise RuntimeError("no top window on desktop")
+        hwnd = target or top
+        text = ic.read_text(hwnd)
+        src = "child_edit" if target else "top_window"
     with open(path, "w", encoding="utf-8") as f:
         f.write(text)
     return {"ok": True, "path": path, "chars": len(text),
-            "bytes": os.path.getsize(path), "readback": text}
+            "bytes": os.path.getsize(path), "readback": text,
+            "source": src, "hwnd": int(hwnd)}
+
+
+def handle_save_file(params):
+    desktop_name = _require(params, "desktop")
+    _require(params, "path")
+    hdesk = _open_or_get(desktop_name)
+    try:
+        return cap._input_via_worker(desktop_name, hdesk, _exec_save_file, params)
+    except TimeoutError:
+        return {"ok": False, "error": "save timeout"}
+    except Exception as e:
+        return {"ok": False, "error": repr(e)}
 
 
 

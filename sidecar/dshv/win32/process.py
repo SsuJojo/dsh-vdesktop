@@ -5,6 +5,7 @@ desktops that are not currently visible — that is how we prove a process is
 really running inside our virtual desktop.
 """
 
+import os
 import time
 from ctypes import byref, c_void_p, create_unicode_buffer, sizeof, windll, wintypes
 from ctypes.wintypes import DWORD
@@ -89,13 +90,34 @@ def create_process_on_desktop(
     deadline = time.perf_counter() + wait_window_ms / 1000.0 if wait_window_ms > 0 else 0
     try:
         if wait_window_ms > 0 and hdesk:
+            # 0.2.1：Win11 Notepad 等应用的实际窗口属于新启动的子进程 pid，
+            # 与 CreateProcess 返回的 pid 不同 → 只按 pid 找永远 hwnd=None。
+            # 改为：先按 pid 找（精确），超时前最后 1s 回退到"桌面首个可见
+            # 非 shell 顶层窗"（窗口名与 exe 无关，但比永远 None 强）。
+            deadline = time.perf_counter() + wait_window_ms / 1000.0
+            fallback_at = deadline - 1.0
             while True:
                 hwnd, title, rect = _find_first_window_of_pid(hdesk, pid)
                 if hwnd:
                     break
-                if time.perf_counter() >= deadline:
+                now = time.perf_counter()
+                if now >= deadline:
+                    # 最后兜底：枚举桌面首个可见应用窗
+                    for wh in enumerate_desktop_windows(hdesk):
+                        info = window_info_fast(wh)
+                        if (info["visible"] and info["class"]
+                                and info["class"] not in _SHELL_CLASSES
+                                and info["class"] != "Static"
+                                and info["pid"] != os.getpid()):
+                            hwnd = wh
+                            title = ""
+                            rect = None
+                            break
                     break
-                time.sleep(0.2)
+                if now >= fallback_at:
+                    time.sleep(0.1)
+                else:
+                    time.sleep(0.2)
     finally:
         if hdesk:
             close_desktop(hdesk)
