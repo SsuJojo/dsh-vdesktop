@@ -1102,6 +1102,12 @@ def _cold_capture(out_path, max_long_edge, fmt, quality, region,
         try:
             disp = capture_gdi.capture_desktop(
                 out_path, max_long_edge=max_long_edge, fmt=fmt, quality=quality)
+            # 0.2.1: GDI capture returns imagePath but no bytes field; fill it
+            # so callers (vdesk_screenshot / vdesk_zoom) report real file size.
+            try:
+                disp["bytes"] = os.path.getsize(disp.get("imagePath") or out_path)
+            except OSError:
+                disp["bytes"] = 0
             disp["channel"] = "display"
             disp["black"] = False
             disp["black_info"] = {"black": False, "reason": "display_fallback"}
