@@ -98,7 +98,7 @@ function buildTools(supervisor: SidecarSupervisor): ToolDef[] {
     },
     {
       name: 'vdesk_type',
-      description: '向虚拟桌面的目标窗口写入文本（当前环境为 SetWindowTextW 替换整段文本）。',
+      description: '向虚拟桌面的目标窗口写入文本，语义为整段替换（绝不追加）；未指定 hwnd 时默认写入 desktop.create 启动的窗口。Win11 记事本等 RichEdit 控件自动走 EM_REPLACESEL。',
       parameters: {
         type: 'object',
         properties: {
@@ -228,6 +228,24 @@ function buildTools(supervisor: SidecarSupervisor): ToolDef[] {
       },
       output: OUTPUT_SPEC,
       execute: async (p) => supervisor.call('window.find', p, 45_000),
+    },
+    {
+      name: 'vdesk_dismiss_dialog',
+      description: '关闭虚拟桌面上的模态确认框（如记事本“保存更改？”），可指定按钮标题列表；默认点“不保存/Don’t Save/取消”。当窗口树里看不到模态框但截图里有时用。',
+      parameters: {
+        type: 'object',
+        properties: {
+          desktop: { type: 'string' },
+          titles: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '要点击的按钮标题，按顺序匹配；默认 ["不保存","Don\'t Save","取消","Cancel"]',
+          },
+        },
+        required: ['desktop'],
+      },
+      output: OUTPUT_SPEC,
+      execute: async (p) => supervisor.call('desktop.dismiss_dialog', p, 30_000),
     },
   ];
 }

@@ -487,6 +487,10 @@ def set_text_timeout(hwnd_target, text: str, timeout_ms: int = 3000) -> dict:
     """用 SendMessageTimeoutW 跨进程发 WM_SETTEXT，带 readback。
 
     返回 {ok, sent, readback, winerror, method}；ok = 消息成功送达且读回一致。
+
+    v0.2.3: ok 改为严格相等（原先 `text in rb` 会把"旧内容 + 新内容"的追加
+    结果误判为成功，Win11 Notepad 的 RichEditD2DPT 上 WM_SETTEXT 不替换，
+    type_chain 的 WM_CHAR 又追加一遍 → 文本翻倍）。
     """
     if not hwnd_target:
         return {"ok": False, "sent": text, "readback": "",
@@ -506,8 +510,71 @@ def set_text_timeout(hwnd_target, text: str, timeout_ms: int = 3000) -> dict:
     time.sleep(0.05)
     rb = read_text(hwnd_target)
     winerror = kernel32.GetLastError()
-    return {"ok": bool(ret) and (text in rb), "sent": text,
+    return {"ok": bool(ret) and rb == text, "sent": text,
             "readback": rb, "winerror": winerror, "method": "wm_settext"}
+
+
+# v0.2.3 RichEditD2DPT 的 WM_SETTEXT 不替换内容（只追加/忽略），用标准
+# EM_SETSEL + EM_REPLACESEL 走 RichEdit 原生"全选替换"通道；二者都不行
+# 才降级 WM_CHAR 逐字输入（此时先发 Ctrl+A + WM_CLEAR 保证替换语义）。
+EM_SETSEL = 0x00B1
+EM_REPLACESEL = 0x00C2
+WM_CLEAR = 0x0303
+WM_KEYDOWN = 0x0100
+WM_KEYUP = 0x0101
+VK_CONTROL = 0x11
+VK_A = 0x41
+
+
+def _sendmsg_timeout(hwnd, msg, wparam, lparam, timeout_ms=1500):
+    user32.SendMessageTimeoutW.argtypes = [
+        HWND, UINT, WPARAM, ctypes.c_void_p, UINT, UINT,
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    user32.SendMessageTimeoutW.restype = ctypes.c_void_p
+    res = ctypes.c_size_t(0)
+    try:
+        return user32.SendMessageTimeoutW(
+            hwnd, msg, wparam, lparam, SMTO_ABORTIFHUNG, timeout_ms,
+            ctypes.byref(res))
+    except Exception:
+        return 0
+
+
+def set_text_replace(hwnd_target, text: str, timeout_ms: int = 3000) -> dict:
+    """Replace the full text of ``hwnd_target`` (never append).
+
+    Order: WM_SETTEXT -> RichEdit EM_SETSEL(0,-1)+EM_REPLACESEL ->
+    Ctrl+A/WM_CLEAR + WM_CHAR typing.  Each step verifies with an exact
+    readback match, so a silently-appended result can never be reported ok.
+    """
+    if not hwnd_target:
+        return {"ok": False, "readback": "", "method": "none", "note": "no hwnd"}
+
+    # 1) WM_SETTEXT (works on NotepadTextBox / classic Edit)
+    r = set_text_timeout(hwnd_target, text, timeout_ms)
+    if r.get("ok"):
+        return r
+
+    # 2) RichEdit native full-select + replace
+    if _sendmsg_timeout(hwnd_target, EM_SETSEL, 0, -1, timeout_ms):
+        buf = ctypes.c_wchar_p(text)
+        if _sendmsg_timeout(hwnd_target, EM_REPLACESEL, 0, buf, timeout_ms):
+            time.sleep(0.05)
+            rb = read_text(hwnd_target)
+            if rb == text:
+                return {"ok": True, "sent": text, "readback": rb,
+                        "method": "richedit_replace"}
+
+    # 3) Last resort: clear, then type char-by-char.  WM_SETTEXT above may have
+    #    left stale content, so explicitly select-all + WM_CLEAR first.
+    _sendmsg_timeout(hwnd_target, EM_SETSEL, 0, -1, timeout_ms)
+    _sendmsg_timeout(hwnd_target, WM_CLEAR, 0, 0, timeout_ms)
+    typed = type_chain(text, hwnd_top=hwnd_target, hwnd_target=hwnd_target)
+    rb = typed.get("readback") or read_text(hwnd_target)
+    return {"ok": bool(typed.get("landed")) and rb == text,
+            "sent": text, "readback": rb,
+            "method": "clear_then_type", "levels": typed.get("levels")}
 
 
 def mouse_chain(action, x, y, hwnd_top=None, hwnd_target=None,

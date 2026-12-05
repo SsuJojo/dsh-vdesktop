@@ -107,7 +107,7 @@ def create_process_on_desktop(
                         info = window_info_fast(wh)
                         if (info["visible"] and info["class"]
                                 and info["class"] not in _SHELL_CLASSES
-                                and info["class"] != "Static"
+                                and info["class"] not in _NON_APP_CLASSES
                                 and info["pid"] != os.getpid()):
                             hwnd = wh
                             title = ""
@@ -191,6 +191,18 @@ _SHELL_CLASSES = {
     "TaskListThumbnailWnd", "ForegroundStaging", "SysShadow",
 }
 
+# v0.2.3: create_process_on_desktop 的"首个可见窗"兜底曾选中
+# UAC_InputIndicatorOverlayWnd / tooltips_class32 等系统浮层，导致
+# desktop.create 回传错误 hwnd。这些类永远不是用户应用窗口。
+_NON_APP_CLASSES = {
+    "UAC_InputIndicatorOverlayWnd", "UAC Input Indicator", "DirectUIHWND",
+    "tooltips_class32", "MS_WebcheckMonitor", "BluetoothNotificationAreaIconWindowClass",
+    "MiracastConnectionWindowClass", "SystemTray_Main", "TabletPenServiceHelperClass",
+    "DDEMLEvent", "DDEMLMom", "GDI+ Hook Window Class", "Static", "IME",
+    "MSCTFIME UI", "CiceroUIWndFrame", "Windows.UI.Core.CoreWindow",
+    "InputNonClientPointerSource",
+}
+
 
 def shell_pids() -> set:
     """桌面 shell 相关进程 PID 集合（explorer 等）+ 自身进程，不得被 terminate。
@@ -240,13 +252,12 @@ def window_info_fast(hwnd: int) -> dict:
     return {"hwnd": hwnd, "class": cls, "visible": vis, "pid": pid}
 
 
-def killable_pids(hdesk) -> set:
+def killable_pids(hdesk, include_hidden=False) -> set:
     """枚举桌面上所有顶层窗，收集 PID，过滤掉 shell 类与自身。
 
-    与 desktop_processes 的差异：跳过 _SHELL_CLASSES 类名的顶层窗，
-    并额外排除 shell_pids() 返回的 PID。用于所有"杀桌面上进程"路径。
-    （大脑 1527ba854fe1 F1：改用 window_info_fast 本地查询，
-    冻结桌面上 close 不再因 GetWindowTextW 挂死）
+    v0.2.3: include_hidden=True 时不再要求 IsWindowVisible —— 单实例应用
+    （Win11 Notepad）的模态对话框 / 隐藏窗口同样持有进程，close 时必须
+    一并清掉，否则 desktop.close 只 CloseDesktop 而进程残留。
     """
     excluded = shell_pids()
     out = set()
@@ -256,7 +267,7 @@ def killable_pids(hdesk) -> set:
             continue
         if info["class"] in _SHELL_CLASSES:
             continue
-        if not info["visible"]:
+        if not include_hidden and not info["visible"]:
             continue
         pid = info["pid"]
         if pid and pid not in excluded:

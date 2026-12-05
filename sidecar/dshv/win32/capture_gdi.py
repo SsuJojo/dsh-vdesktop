@@ -145,8 +145,16 @@ def _display_dc(timeout_s: float = 15.0):
     import time as _time
 
     deadline = _time.monotonic() + timeout_s
+    last_exc = None
     while True:
-        cand = gdi32.CreateDCW("DISPLAY")
+        try:
+            cand = gdi32.CreateDCW("DISPLAY")
+        except Exception as e:
+            # v0.2.3: on some freshly-created desktops CreateDCW raises an
+            # access violation (0x48) instead of returning an invalid DC.
+            # Treat it as a transient failure and retry within the budget.
+            last_exc = e
+            cand = 0
         if cand and cand < (1 << 63):
             return cand
         if _time.monotonic() >= deadline:
@@ -154,6 +162,7 @@ def _display_dc(timeout_s: float = 15.0):
         _time.sleep(0.5)
     raise RuntimeError(
         "CreateDC('DISPLAY') failed after patient retries — is this thread attached to a desktop?"
+        + (f" (last: {last_exc!r})" if last_exc else "")
     )
 
 

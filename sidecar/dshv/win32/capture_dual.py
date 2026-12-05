@@ -88,6 +88,7 @@ def _set_proto():
     # byref(defs.RECT) while this module uses wintypes.RECT; a typed argtype
     # with one RECT class breaks the other ("expected LP_RECT instance ...").
     user32.EnumWindows.argtypes = [c_void_p, LPARAM]
+    user32.EnumDesktopWindows.argtypes = [c_void_p, c_void_p, LPARAM]
     user32.EnumChildWindows.argtypes = [HWND, c_void_p, LPARAM]
     user32.PrintWindow.argtypes = [HWND, HDC, UINT]
     user32.PrintWindow.restype = BOOL
@@ -275,8 +276,14 @@ def _get_pw_worker(name, hdesk):
 def _printwindow_via_worker(name, hdesk, out_path, max_long_edge, fmt, quality,
                             full_desktop=False):
     w = _get_pw_worker(name, hdesk)
+    # v0.2.3: a failed SetThreadDesktop used to be silently ignored, so the
+    # worker captured the DEFAULT desktop while claiming it captured the vdesk.
+    # Fail loudly instead of returning a misleading frame.
+    err = getattr(w, "_attach_err", None)
+    if err:
+        raise RuntimeError("printwindow worker not attached to desktop: " + err)
     return w.submit(
-        (out_path, max_long_edge, fmt, quality, full_desktop), {},
+        (out_path, max_long_edge, fmt, quality, full_desktop, hdesk), {},
         timeout_s=_PW_TIMEOUT_S,
     )
 
@@ -810,12 +817,13 @@ def _create_dib_from_raw(w: int, h: int, raw_bgra: bytes):
 
 
 def capture_printwindow(out_path, max_long_edge=1280, fmt="jpeg", quality=80,
-                        full_desktop=False):
+                        full_desktop=False, hdesk=None):
     """PrintWindow 逐顶层窗合成。调用线程须已 SetThreadDesktop。
 
-    full_desktop=True（M7 desktop 通道）：先 Blt 会话壁纸，再把任务栏
-    （Shell_TrayWnd）一并合成 → 完整 Windows 桌面外观；False = 旧行为
-    （黑底 + 仅应用窗口）。
+    v0.2.3: when ``hdesk`` is supplied, enumerate via EnumDesktopWindows(hdesk)
+    instead of EnumWindows().  EnumWindows() enumerates the calling thread's
+    current desktop; if SetThreadDesktop silently failed, it composited the
+    default desktop into a frame that was reported as the virtual desktop's.
     """
     _t0 = time.monotonic()
     _tk = {}
@@ -866,7 +874,10 @@ def capture_printwindow(out_path, max_long_edge=1280, fmt="jpeg", quality=80,
             hwnds.append(k)
         return True
 
-    user32.EnumWindows(_enum_cb, 0)
+    if hdesk:
+        user32.EnumDesktopWindows(hdesk, _enum_cb, 0)
+    else:
+        user32.EnumWindows(_enum_cb, 0)
     _tk["enum"] = time.monotonic()
 
     try:

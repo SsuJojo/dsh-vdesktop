@@ -40,6 +40,8 @@ except Exception:
     E_INTERNAL = -32603
 
 _USER32 = ctypes.windll.user32
+_USER32.GetParent.argtypes = [ctypes.c_void_p]
+_USER32.GetParent.restype = ctypes.c_void_p
 
 # name -> hDesktop 句柄表（进程内）
 _SESSIONS: dict = {}
@@ -47,6 +49,10 @@ _SESSIONS: dict = {}
 # processes remain attached. Track names closed in this sidecar so desktop.list
 # and sweep don't report zombies; create clears the mark.
 _CLOSED_DESKTOPS: set = set()
+# v0.2.3: hwnd returned by desktop.create, used as the default target for
+# input.type/read_text/save.file so multi-window apps (Win11 Notepad) don't
+# get typed into an arbitrary older window.
+_CREATED_HWNDS: dict = {}
 
 # ---------------------------------------------------------------- shell 守卫
 # 大脑 0205ec96b216：withShell（vdesk 拉起自己的 explorer：壁纸/任务栏/
@@ -746,6 +752,10 @@ def handle_desktop_create(params):
     _SESSIONS[name] = hdesk
     info = win_process.create_process_on_desktop(
         name, exe, args=args, wait_window_ms=5000)
+    if info.get("hwnd"):
+        _CREATED_HWNDS[name] = int(info["hwnd"])
+    else:
+        _CREATED_HWNDS.pop(name, None)
     shell_pid = None
     shell_ready = False
     shell_err = None
@@ -793,6 +803,7 @@ def handle_desktop_close(params):
     cap.stop_session_heartbeat(name)
     cap.reset_session_state(name)
     _CLOSED_DESKTOPS.add(name)
+    _CREATED_HWNDS.pop(name, None)
     h = _SESSIONS.pop(name, None)
     if not h:
         try:
@@ -835,7 +846,9 @@ def handle_desktop_close(params):
                 pass
         try:
             # 不得改用 desktop_processes，会误杀 explorer
-            pids = win_process.killable_pids(h) | vdesk_shell_only
+            # v0.2.3: include_hidden=True —— 单实例应用的模态对话框/隐藏窗
+            # 同样持有进程，不杀会在下一次 create 时变成孤儿窗口。
+            pids = win_process.killable_pids(h, include_hidden=True) | vdesk_shell_only
             killed_shell = sorted(vdesk_shell_only)
             _dbg("close %s kill_pids=%s killed_shell=%s" % (
                 name, sorted(pids), killed_shell))
@@ -914,18 +927,41 @@ def _exec_type(hdesk, params):
         return {"ok": False, "error": "empty text"}
     explicit = params.get("hwnd")
     if explicit:
-        top, target = int(explicit), int(explicit)
+        # v0.2.3: an explicit hwnd may be a TOP-LEVEL window (e.g. the one
+        # returned by desktop.create) or a text child.  Resolve top-level
+        # windows to their text child before calling WM_SETTEXT/EM_REPLACESEL.
+        top = int(explicit)
+        cls = _class_name(top)
+        if ic._is_text_child(cls):
+            target = top
+        else:
+            target = ic.find_edit_child_fast(top) or top
     else:
         top, target = _wait_for_target_fast(hdesk)
-    # 快路径：目标为文本子窗（含 RichEdit）→ WM_SETTEXT 直塞
+    # 快路径：目标为文本子窗（含 RichEdit）→ 全量替换直塞
+    # v0.2.3: 用 set_text_replace（严格相等校验 + RichEdit 原生替换），
+    # 杜绝旧版 WM_SETTEXT 在 RichEditD2DPT 上失效后 type_chain 追加导致翻倍。
     if target and top:
         cls = _class_name(target)
         if ic._is_text_child(cls) or explicit:
             try:
-                r = ic.set_text_timeout(target, text)
+                r = ic.set_text_replace(target, text)
                 if r.get("ok"):
                     return {"ok": True, "readback": r.get("readback"),
                             "method": r.get("method"), "hwnd": int(target)}
+                # v0.2.3: if the target is a RichEditD2DPT and replace failed,
+                # try its parent NotepadTextBox (WM_SETTEXT works there).
+                if not explicit and cls == "RichEditD2DPT":
+                    try:
+                        parent = _USER32.GetParent(int(target))
+                        if parent and ic._is_text_child(_class_name(parent)):
+                            r2 = ic.set_text_replace(parent, text)
+                            if r2.get("ok"):
+                                return {"ok": True, "readback": r2.get("readback"),
+                                        "method": r2.get("method") + ":parent",
+                                        "hwnd": int(parent)}
+                    except Exception:
+                        pass
             except Exception:
                 pass
         elif top and target and cls == "Edit":
@@ -942,12 +978,30 @@ def _exec_type(hdesk, params):
             "hwnd": int(target) if target else None}
 
 
+def _with_default_hwnd(desktop_name, params):
+    """v0.2.3: fill the default hwnd from desktop.create when the caller did
+    not specify one.  Win11 Notepad is single-instance and keeps old windows
+    around; without this, input lands on whichever window is first in Z order.
+    """
+    p = dict(params or {})
+    if not p.get("hwnd"):
+        hwnd = _CREATED_HWNDS.get(desktop_name)
+        if hwnd:
+            try:
+                if _USER32.IsWindow(ctypes.c_void_p(hwnd)):
+                    p["hwnd"] = hwnd
+            except Exception:
+                pass
+    return p
+
+
 def handle_input_type(params):
     # DB-007 段C：attach 移到 worker 线程，主线程只 submit + timeout
     desktop_name = _require(params, "desktop")
     hdesk = _open_or_get(desktop_name)
     try:
-        return cap._input_via_worker(desktop_name, hdesk, _exec_type, params)
+        return cap._input_via_worker(desktop_name, hdesk, _exec_type,
+                                     _with_default_hwnd(desktop_name, params))
     except TimeoutError:
         return {"ok": False, "error": "input timeout"}
     except Exception as e:
@@ -994,6 +1048,12 @@ def _exec_read_text(hdesk, params):
     explicit = params.get("hwnd")
     if explicit:
         hwnd = int(explicit)
+        # v0.2.3: resolve top-level window to its text child, so a hwnd from
+        # desktop.create reads the document content instead of the title bar.
+        if not ic._is_text_child(_class_name(hwnd)):
+            edit = ic.find_edit_child_fast(hwnd)
+            if edit:
+                hwnd = edit
         return {"ok": True, "text": ic.read_text(hwnd),
                 "source": "explicit_hwnd", "hwnd": hwnd}
     top, target = _wait_for_target_fast(hdesk)
@@ -1014,7 +1074,8 @@ def handle_input_read_text(params):
     hdesk = _open_or_get(desktop_name)
     try:
         return cap._input_via_worker(desktop_name, hdesk,
-                                     _exec_read_text, params)
+                                     _exec_read_text,
+                                     _with_default_hwnd(desktop_name, params))
     except TimeoutError:
         return {"ok": False, "text": "", "source": "input_timeout"}
     except Exception as e:
@@ -1400,7 +1461,7 @@ def handle_desktop_sweep(params):
             h = win_desktop.open_desktop(n, DESKTOP_ALL)
             try:
                 # 不得改用 desktop_processes，会误杀 explorer
-                pids = win_process.killable_pids(h)
+                pids = win_process.killable_pids(h, include_hidden=True)
                 if pids:
                     win_process.terminate_pids(pids)
             except Exception as e:
@@ -1424,6 +1485,11 @@ def _exec_save_file(hdesk, params):
     explicit = params.get("hwnd")
     if explicit:
         hwnd = int(explicit)
+        # v0.2.3: resolve top-level -> text child (see _exec_read_text).
+        if not ic._is_text_child(_class_name(hwnd)):
+            edit = ic.find_edit_child_fast(hwnd)
+            if edit:
+                hwnd = edit
         text = ic.read_text(hwnd)
         src = "explicit_hwnd"
     else:
@@ -1445,7 +1511,8 @@ def handle_save_file(params):
     _require(params, "path")
     hdesk = _open_or_get(desktop_name)
     try:
-        return cap._input_via_worker(desktop_name, hdesk, _exec_save_file, params)
+        return cap._input_via_worker(desktop_name, hdesk, _exec_save_file,
+                                     _with_default_hwnd(desktop_name, params))
     except TimeoutError:
         return {"ok": False, "error": "save timeout"}
     except Exception as e:
@@ -2058,6 +2125,49 @@ def handle_window_find(params):
     except Exception as e:
         return {"ok": False, "error": repr(e), "matches": []}
 
+def _exec_dismiss_dialog(hdesk, params):
+    """v0.2.3: find modal #32770 dialogs on the desktop and click a button.
+
+    Win11 Notepad's "save changes?" dialog is a system modal whose buttons
+    are not exposed as titled child HWNDs in window.tree.  Enumerate the
+    dialog children directly and send BM_CLICK to the first button whose
+    title matches one of ``titles``.
+    """
+    BM_CLICK = 0x00F5
+    titles = [str(t) for t in (params.get("titles") or
+                               ["不保存", "Don't Save", "取消", "Cancel"])]
+    clicked = []
+    found = []
+    for hwnd in win_process.enumerate_desktop_windows(hdesk):
+        if _class_name(hwnd) != "#32770":
+            continue
+        found.append(int(hwnd))
+        kids = ic.find_child_windows(hwnd)
+        for k in kids:
+            kt = (k.get("text") or "").strip()
+            if k.get("class") == "Button" and kt in titles:
+                try:
+                    _USER32.SendMessageW(ctypes.c_void_p(k["hwnd"]), BM_CLICK, 0, 0)
+                    clicked.append({"hwnd": int(k["hwnd"]), "title": kt})
+                except Exception as e:
+                    clicked.append({"hwnd": int(k["hwnd"]), "title": kt,
+                                    "error": repr(e)})
+                break
+    return {"ok": True, "dialogs": found, "clicked": clicked}
+
+
+def handle_dismiss_dialog(params):
+    desktop_name = _require(params, "desktop")
+    hdesk = _open_or_get(desktop_name)
+    try:
+        return cap._input_via_worker(desktop_name, hdesk,
+                                     _exec_dismiss_dialog, params, timeout_s=8.0)
+    except TimeoutError:
+        return {"ok": False, "error": "dismiss_dialog timeout"}
+    except Exception as e:
+        return {"ok": False, "error": repr(e)}
+
+
 _HANDLERS = {
     "desktop.create": handle_desktop_create,
     "desktop.close": handle_desktop_close,
@@ -2082,6 +2192,7 @@ _HANDLERS["input.mouse"] = handle_input_mouse
 _HANDLERS["capture.zoom"] = handle_capture_zoom
 _HANDLERS["window.tree"] = handle_window_tree
 _HANDLERS["window.find"] = handle_window_find
+_HANDLERS["desktop.dismiss_dialog"] = handle_dismiss_dialog
 
 
 def dispatch(req):
