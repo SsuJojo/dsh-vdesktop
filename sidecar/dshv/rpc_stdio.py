@@ -185,7 +185,8 @@ def _open_or_get(name: str) -> int:
     return h
 
 
-_TARGET_CLASS_PRIORITY = ("Notepad",)
+_TARGET_CLASS_PRIORITY = ("Notepad", "CabinetWClass", "ConsoleWindowClass")
+_NON_TARGET_CLASSES = {"wetype.statusbar.window", "StatusBarWnd", "MSCTFIME UI", "IME", "CiceroUIWndFrame", "NarratorHelperWindow", "Tao Thread Event Target", "CEF-OSC-WIDGET", "Dwm", "ForegroundStaging", "SysShadow", "Windows.UI.Core.CoreWindow", "WinUIDesktopWin32WindowClass"}
 
 
 def _pick_top_and_target(hdesk):
@@ -261,7 +262,7 @@ def _pick_top_and_target_fast(hdesk):
         if not info.get("visible"):
             continue
         cls = info.get("class", "")
-        if not cls or cls in win_process._SHELL_CLASSES:
+        if not cls or cls in win_process._SHELL_CLASSES or cls in _NON_TARGET_CLASSES:
             continue
         # M5b：跳自身进程窗口（心跳锚窗）与 Static 类（任一 sidecar 的锚窗）——
         # 锚窗 Z 序最前，不跳过会吞掉全部点击/输入（用户实测"点击没效果"根因）

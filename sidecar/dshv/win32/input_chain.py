@@ -260,6 +260,7 @@ def _target_window(hwnd_top, hwnd_target):
     return hwnd_target or hwnd_top
 
 def type_chain(text, hwnd_top=None, hwnd_target=None, order=None) -> dict:
+    text = _clean_text(text) if text else text
     levels = []
     target = _target_window(hwnd_top, hwnd_target)
     for method in _resolve_order(order):
