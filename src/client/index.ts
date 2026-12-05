@@ -99,17 +99,36 @@ export function install(loader: {
                 React.useEffect(() => {
                   if (!open) return;
                   let cancel = false;
-                  void probeFrameServer().then((r) => {
-                    if (cancel) return;
-                    setInfo(r);
-                    if (r && r.desktops.length > 0 && !desktop) {
-                      setDesktop(r.desktops[0]);
-                    }
-                  });
+                  const tick = () => {
+                    void probeFrameServer().then((r) => {
+                      if (cancel) return;
+                      // v0.2.3: only replace info when the list actually changed,
+                      // so the panel (mounted on `info`) is not torn down every poll.
+                      setInfo((prev) => {
+                        if (prev && r && prev.port === r.port &&
+                            prev.desktops.length === r.desktops.length &&
+                            prev.desktops.every((d, i) => d === r.desktops[i])) {
+                          return prev;
+                        }
+                        return r;
+                      });
+                    });
+                  };
+                  tick();
+                  const timer = window.setInterval(tick, 3000);
                   return () => {
                     cancel = true;
+                    window.clearInterval(timer);
                   };
                 }, [open, reprobe]); // eslint-disable-line react-hooks/exhaustive-deps
+
+                // v0.2.3: keep the selection valid as desktops come and go.
+                React.useEffect(() => {
+                  if (!info || info.desktops.length === 0) return;
+                  if (!desktop || !info.desktops.includes(desktop)) {
+                    setDesktop(info.desktops[0]);
+                  }
+                }, [info, desktop]);
 
                 // 面板挂载/销毁（StrictMode 双重 effect 安全：start/destroy 幂等）
                 React.useEffect(() => {
