@@ -43,6 +43,10 @@ _USER32 = ctypes.windll.user32
 
 # name -> hDesktop 句柄表（进程内）
 _SESSIONS: dict = {}
+# 0.2.2: OS keeps enumerating a desktop after CloseDesktop when other
+# processes remain attached. Track names closed in this sidecar so desktop.list
+# and sweep don't report zombies; create clears the mark.
+_CLOSED_DESKTOPS: set = set()
 
 # ---------------------------------------------------------------- shell 守卫
 # 大脑 0205ec96b216：withShell（vdesk 拉起自己的 explorer：壁纸/任务栏/
@@ -738,6 +742,7 @@ def handle_desktop_create(params):
     with_shell = bool(params.get("withShell", True))
     hdesk = win_desktop.create_desktop(name)
     win_desktop.set_thread_desktop(hdesk)
+    _CLOSED_DESKTOPS.discard(name)
     _SESSIONS[name] = hdesk
     info = win_process.create_process_on_desktop(
         name, exe, args=args, wait_window_ms=5000)
@@ -787,6 +792,7 @@ def handle_desktop_close(params):
     # 先停会话心跳，避免向已销毁桌面继续 tick（大脑 0aa2669e6cd7 替换块 2C）
     cap.stop_session_heartbeat(name)
     cap.reset_session_state(name)
+    _CLOSED_DESKTOPS.add(name)
     h = _SESSIONS.pop(name, None)
     if not h:
         try:
@@ -853,7 +859,7 @@ def handle_desktop_list(params):
     names = []
     try:
         for n in win_desktop.enumerate_desktops():
-            if isinstance(n, str) and n.startswith("dshv-"):
+            if isinstance(n, str) and n.startswith("dshv-") and n not in _CLOSED_DESKTOPS:
                 names.append(n)
     except Exception as e:
         raise RuntimeError("enumerate_desktops failed: " + str(e))
@@ -1401,6 +1407,8 @@ def handle_desktop_sweep(params):
                 # M2 小修（大脑裁决）：terminate_pids 失败不再静默
                 kill_errors.append(f"{n}: {e!r}")
             win_desktop.close_desktop(h)
+            _CLOSED_DESKTOPS.add(n)
+            _SESSIONS.pop(n, None)
             swept.append(n)
         except Exception as e:
             remaining.append(n)
@@ -1913,6 +1921,143 @@ def handle_desktop_launch(params):
         return {"ok": False, "error": "launch timeout"}
     except Exception as e:
         return {"ok": False, "error": repr(e)}
+
+# ---------------------------------------------------------------------------
+# 0.2.2 window tree: structured UI hierarchy so the agent can reason about
+# controls without screenshotting every step. Runs inside the input worker
+# (GetWindowText/GetWindowRect can block on frozen windows).
+# ---------------------------------------------------------------------------
+_TREE_SHELL_CLASSES = {
+    "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd",
+    "TaskListThumbnailWnd", "ForegroundStaging", "SysShadow",
+    "Dwm", "wetype.statusbar.window", "MSCTFIME UI", "IME",
+    "CiceroUIWndFrame", "NarratorHelperWindow", "Tao Thread Event Target",
+    "CEF-OSC-WIDGET", "Windows.UI.Core.CoreWindow", "Static",
+}
+
+
+def _tree_node(hwnd, depth, max_depth, counter, max_nodes, include_hidden):
+    """Recursively describe one window. counter is a mutable [int]."""
+    if depth > max_depth or counter[0] >= max_nodes:
+        return None
+    try:
+        info = win_process.window_info_fast(hwnd)
+    except Exception:
+        return None
+    cls = info.get("class", "")
+    if not cls:
+        return None
+    visible = bool(info.get("visible"))
+    if (not include_hidden) and (not visible or cls in _TREE_SHELL_CLASSES):
+        return None
+    # Full window_info uses GetWindowTextW/GetWindowRect (may block), but the
+    # worker + timeout bounds it. Fall back to fast values on error.
+    try:
+        full = win_process.window_info(hwnd)
+        title = _clean_text(full.get("title", "")) if "_clean_text" in globals() else full.get("title", "")
+        rect = full.get("rect")
+    except Exception:
+        title, rect = "", None
+    node = {
+        "hwnd": int(hwnd),
+        "class": cls,
+        "title": title,
+        "rect": rect,
+        "visible": visible,
+        "pid": int(info.get("pid") or 0),
+        "isText": bool(ic._is_text_child(cls)),
+        "children": [],
+    }
+    counter[0] += 1
+    try:
+        kids = ic.find_child_windows(hwnd)
+    except Exception:
+        kids = []
+    for kid in kids:
+        if counter[0] >= max_nodes:
+            node["truncated"] = True
+            break
+        child = _tree_node(kid["hwnd"], depth + 1, max_depth, counter,
+                           max_nodes, include_hidden)
+        if child is not None:
+            node["children"].append(child)
+    return node
+
+
+def _exec_window_tree(hdesk, params):
+    max_depth = max(1, min(int(params.get("maxDepth") or 5), 10))
+    max_nodes = max(1, min(int(params.get("maxNodes") or 120), 500))
+    include_hidden = bool(params.get("includeHidden", False))
+    roots = []
+    counter = [0]
+    for h in win_process.enumerate_desktop_windows(hdesk):
+        if counter[0] >= max_nodes:
+            break
+        node = _tree_node(h, 0, max_depth, counter, max_nodes, include_hidden)
+        if node is not None:
+            roots.append(node)
+    return {"ok": True, "windows": roots, "count": len(roots),
+            "nodes": counter[0], "maxDepth": max_depth,
+            "maxNodes": max_nodes, "truncated": counter[0] >= max_nodes}
+
+
+def handle_window_tree(params):
+    desktop_name = _require(params, "desktop")
+    hdesk = _open_or_get(desktop_name)
+    try:
+        return cap._input_via_worker(desktop_name, hdesk, _exec_window_tree, params)
+    except TimeoutError:
+        return {"ok": False, "error": "window.tree timeout", "windows": []}
+    except Exception as e:
+        return {"ok": False, "error": repr(e), "windows": []}
+
+
+def _exec_window_find(hdesk, params):
+    """Find controls by class/title substring; returns flat matches with hwnd.
+
+    0.2.2: reuse _exec_window_tree (proven to finish inside the worker with
+    maxNodes bound) instead of a separate recursive walk that could exceed
+    the worker timeout on large desktops.
+    """
+    cls_q = str(params.get("class") or "").lower()
+    title_q = str(params.get("title") or "").lower()
+    text_only = bool(params.get("textOnly", False))
+    limit = max(1, min(int(params.get("limit") or 30), 200))
+    tree = _exec_window_tree(hdesk, {"maxDepth": 8, "maxNodes": 200,
+                                     "includeHidden": bool(params.get("includeHidden", False))})
+    matches = []
+
+    def flatten(nodes):
+        for n in nodes:
+            if len(matches) >= limit:
+                return
+            cls = n.get("class", "")
+            title = n.get("title", "") or ""
+            ok_text = (not text_only) or n.get("isText")
+            ok_cls = (not cls_q) or cls_q in cls.lower()
+            ok_title = (not title_q) or title_q in title.lower()
+            if ok_text and ok_cls and ok_title:
+                matches.append({"hwnd": n.get("hwnd"), "class": cls,
+                                "title": title, "rect": n.get("rect"),
+                                "visible": n.get("visible"),
+                                "isText": bool(n.get("isText"))})
+            flatten(n.get("children", []))
+
+    flatten(tree.get("windows", []))
+    return {"ok": True, "matches": matches, "count": len(matches),
+            "nodes": tree.get("nodes"), "truncated": tree.get("truncated")}
+
+
+def handle_window_find(params):
+    desktop_name = _require(params, "desktop")
+    hdesk = _open_or_get(desktop_name)
+    try:
+        return cap._input_via_worker(desktop_name, hdesk, _exec_window_find, params)
+    except TimeoutError:
+        return {"ok": False, "error": "window.find timeout", "matches": []}
+    except Exception as e:
+        return {"ok": False, "error": repr(e), "matches": []}
+
 _HANDLERS = {
     "desktop.create": handle_desktop_create,
     "desktop.close": handle_desktop_close,
@@ -1935,6 +2080,8 @@ _HANDLERS["capture.cursor"] = handle_capture_cursor
 _HANDLERS["input.keyboard"] = handle_input_keyboard
 _HANDLERS["input.mouse"] = handle_input_mouse
 _HANDLERS["capture.zoom"] = handle_capture_zoom
+_HANDLERS["window.tree"] = handle_window_tree
+_HANDLERS["window.find"] = handle_window_find
 
 
 def dispatch(req):

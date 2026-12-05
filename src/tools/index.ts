@@ -196,6 +196,39 @@ function buildTools(supervisor: SidecarSupervisor): ToolDef[] {
       output: OUTPUT_SPEC,
       execute: async (p) => supervisor.call('input.mouse', p, 45_000),
     },
+    {
+      name: 'vdesk_window_tree',
+      description: '获取虚拟桌面的窗口控件树（顶层窗 + 子控件），返回 hwnd/class/title/rect/visible/isText/children。用结构化 UI 替代反复截图，先看树再决定点哪。',
+      parameters: {
+        type: 'object',
+        properties: {
+          desktop: { type: 'string' },
+          maxDepth: { type: 'number', description: '最大深度 1-10，默认 5' },
+          maxNodes: { type: 'number', description: '最大节点数 1-500，默认 120' },
+          includeHidden: { type: 'boolean', description: '是否包含隐藏/工具窗口，默认 false' },
+        },
+        required: ['desktop'],
+      },
+      output: OUTPUT_SPEC,
+      execute: async (p) => supervisor.call('window.tree', p, 45_000),
+    },
+    {
+      name: 'vdesk_window_find',
+      description: '按窗口类名或标题子串查找控件并返回 hwnd；textOnly=true 只找可输入控件。把 hwnd 传给 vdesk_click/vdesk_type 可直接操作，免去坐标换算。',
+      parameters: {
+        type: 'object',
+        properties: {
+          desktop: { type: 'string' },
+          class: { type: 'string', description: '类名子串，如 Notepad/Edit/RichEdit' },
+          title: { type: 'string', description: '标题子串' },
+          textOnly: { type: 'boolean', description: '只返回可文本输入控件' },
+          limit: { type: 'number', description: '最多返回条数，默认 30' },
+        },
+        required: ['desktop'],
+      },
+      output: OUTPUT_SPEC,
+      execute: async (p) => supervisor.call('window.find', p, 45_000),
+    },
   ];
 }
 

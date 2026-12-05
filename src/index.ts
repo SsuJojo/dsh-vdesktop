@@ -17,7 +17,7 @@ export function apply(ctx: Context, raw: Partial<VDesktopConfig> = {}): void {
 
   registerTools({ ctx, supervisor });
 
-  attachModelGuard(ctx);
+  attachModelGuard(ctx, cfg.textOnlyPresets);
   attachEvents(ctx);
   void sweepOnBoot(supervisor);
 

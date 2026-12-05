@@ -12,6 +12,7 @@ export interface VDesktopConfig {
   webOrigin?: string;      // CORS 白名单（'*' = 任意 origin，配合 token 使用）
   frameDir?: string;       // 帧文件目录（空 = %TEMP%/dshv/frames）
   bindHost?: string;       // 帧服务绑定地址，默认 127.0.0.1
+  textOnlyPresets?: string[]; // 显式声明为纯文本的 preset 名（modelGuard 用）
 }
 
 /**
@@ -39,4 +40,5 @@ export const defaultConfig: Required<VDesktopConfig> = {
   webOrigin: '*',
   frameDir: '',
   bindHost: '127.0.0.1',
+  textOnlyPresets: [],
 };
