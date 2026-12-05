@@ -144,12 +144,16 @@ def _class_name(hwnd) -> str:
 def _send(obj: dict) -> None:
     # 0.2.1：Windows 下 sys.stdout 默认 GBK，ensure_ascii=False 写中文会
     # 变成 GBK 字节，Node 侧按 UTF-8 解码 → \ufffd 乱码。
-    # 改为显式 UTF-8 写 buffer，保证跨进程 JSON 中文/emoji 无损。
-    data = (json.dumps(obj, ensure_ascii=False) + "\n").encode("utf-8")
+    # ensure_ascii=True 把非 ASCII 全部转成 \uXXXX 转义：
+    #   1) 输出是纯 ASCII，绝不会因窗口标题里的孤立 surrogate
+    #      （如 \udcad，GetWindowTextW 读到的坏字符）编码失败；
+    #   2) Node JSON.parse 自动还原中文/emoji，无损。
+    # 这是比显式 UTF-8 buffer 更稳的跨进程方案。
+    data = (json.dumps(obj, ensure_ascii=True) + "\n").encode("ascii")
     try:
         buf = sys.stdout.buffer
     except AttributeError:
-        sys.stdout.write(data.decode("utf-8"))
+        sys.stdout.write(data.decode("ascii"))
     else:
         buf.write(data)
     sys.stdout.flush()

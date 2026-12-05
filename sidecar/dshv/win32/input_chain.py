@@ -77,6 +77,16 @@ def _set_proto():
 
 _set_proto()
 
+def _clean_text(s: str) -> str:
+    """去掉孤立 surrogate（GetWindowTextW 从坏窗口标题读到的 \\ud800-\\udfff），
+    否则 JSON-RPC 的 UTF-8 编码会抛 UnicodeEncodeError。"""
+    if not s:
+        return s
+    if not any(0xD800 <= ord(c) <= 0xDFFF for c in s):
+        return s
+    return "".join("" if 0xD800 <= ord(c) <= 0xDFFF else c for c in s)
+
+
 def read_text(hwnd) -> str:
     if not hwnd:
         return ""
@@ -85,7 +95,7 @@ def read_text(hwnd) -> str:
         buf = ctypes.create_unicode_buffer(n + 1)
         user32.GetWindowTextW(hwnd, buf, n + 1)
         if buf.value:
-            return buf.value
+            return _clean_text(buf.value)
     # 0.2.1：跨进程 RichEdit/Win11 Notepad 的 GetWindowTextW 返回空，
     # 用 SendMessageTimeoutW(WM_GETTEXT) 兜底（带超时，不阻塞冻结桌面）。
     try:
@@ -102,7 +112,7 @@ def read_text(hwnd) -> str:
             hwnd, WM_GETTEXT, 65536, buf, SMTO_ABORTIFHUNG, 1500,
             ctypes.byref(result))
         if ret and buf.value:
-            return buf.value
+            return _clean_text(buf.value)
     except Exception:
         pass
     return ""
