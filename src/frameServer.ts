@@ -285,7 +285,7 @@ export class FrameServer {
         ...cors,
         'Cache-Control': 'no-store',
         'X-Black': '1',
-        'X-Black-Reason': 'tiny_frame_suspected_black',
+        'X-Black-Reason': 'dwm_frozen_black_frame',
         'X-Cursor-X': String(cursorInfo.x ?? -1),
         'X-Cursor-Y': String(cursorInfo.y ?? -1),
         'X-Cursor-Visible': cursorInfo.visible ? '1' : '0',

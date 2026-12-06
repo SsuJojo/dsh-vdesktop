@@ -63,10 +63,6 @@ export class VDesktopPanel {
   // b2（大脑 b1 收口裁决 #7）：dpr 变化（浏览器缩放/跨 DPI）matchMedia 监听
   private dprMediaQuery: MediaQueryList | null = null;
   private dprListener: ((e: MediaQueryListEvent) => void) | null = null;
-  // v0.2.4: a desktop whose process died serves a black frame forever. Auto-revive
-  // once by POSTing /vdesk/launch (notepad) when the frame is reported unavailable.
-  private _reviveAttempts = 0;
-  private _reviving = false;
 
   constructor(root: HTMLElement, opts: VDesktopPanelOptions) {
     this.root = root;
@@ -316,26 +312,6 @@ export class VDesktopPanel {
     }
   }
 
-  /**
-   * v0.2.4: wake a sleeping (black) desktop by launching a fresh window.
-   * Best-effort, at most 2 attempts per selection. The server's /vdesk/launch
-   * forwards to desktop.launch on the same sidecar that owns this desktop.
-   */
-  private async _tryRevive(): Promise<void> {
-    if (this._reviving || this._reviveAttempts >= 2) return;
-    this._reviving = true;
-    this._reviveAttempts++;
-    try {
-      const base = this.frameUrl.replace(/\/vdesk\/frame\/?$/, '');
-      await fetch(base + '/vdesk/launch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ desktop: this.desktop, exe: 'C:\\Windows\\System32\\notepad.exe' }),
-      });
-      if (this.statusFrameEl) this.statusFrameEl.textContent = '唤醒中…';
-    } catch { /* best effort */ }
-    finally { this._reviving = false; }
-  }
 
   private async _fetchOne(): Promise<void> {
     if (this._inFlight) return;
@@ -352,7 +328,6 @@ export class VDesktopPanel {
         this._unavailable = true;
         this._markUnavailable();
         if (this.statusFrameEl) this.statusFrameEl.textContent = '204 视觉不可用';
-        void this._tryRevive();
         return;
       }
       if (!resp.ok) {
@@ -380,13 +355,12 @@ export class VDesktopPanel {
  this.cursorVisible = false;
  }
  const blob = await resp.blob();
-      // v0.2.4: sleeping desktop can serve 200 + all-black PNG (~3KB) whose sidecar failed to flag it.
-      // Detect by size here too so auto-revive works without a server restart (client refreshes with page).
+      // v0.2.4: a non-foreground virtual desktop can serve a 200 + all-black PNG (~3KB) due to DWM frame freeze.
+      // Detect by size so the panel shows an honest status instead of a black rectangle.
       if (blob.size < 8000 && this.frameW >= 640 && this.frameH >= 400) {
         this._unavailable = true;
         this._markUnavailable();
-        if (this.statusFrameEl) this.statusFrameEl.textContent = 'desktop sleeping, reviving...';
-        void this._tryRevive();
+        if (this.statusFrameEl) this.statusFrameEl.textContent = '桌面画面不可用（DWM 冻结）';
         return;
       }
       const bmp = await createImageBitmap(blob);
