@@ -36,6 +36,9 @@ export class VDesktopPanel {
   private _resizeTimer: ReturnType<typeof setTimeout> | null = null;
   private _inFlight = false;
   private _unavailable = false;
+  // v0.2.4: empty-desktop overlay with one-click /vdesk/launch (user-decided, no auto-spawn)
+  private _emptyOverlayEl: HTMLDivElement | null = null;
+  private _launchPending = false;
   private modeBar!: HTMLDivElement;
   private container!: HTMLDivElement;
   private canvas!: HTMLCanvasElement;
@@ -326,8 +329,8 @@ export class VDesktopPanel {
       // 204 先于 resp.ok 判断（大脑原版）
       if (resp.status === 204) {
         this._unavailable = true;
-        this._markUnavailable();
-        if (this.statusFrameEl) this.statusFrameEl.textContent = '204 视觉不可用';
+        this._showEmptyOverlay();
+        if (this.statusFrameEl) this.statusFrameEl.textContent = '204 空桌面';
         return;
       }
       if (!resp.ok) {
@@ -359,8 +362,7 @@ export class VDesktopPanel {
       // Detect by size so the panel shows an honest status instead of a black rectangle.
       if (blob.size < 8000 && this.frameW >= 640 && this.frameH >= 400) {
         this._unavailable = true;
-        this._markUnavailable();
-        if (this.statusFrameEl) this.statusFrameEl.textContent = '桌面画面不可用（DWM 冻结）';
+        this._showEmptyOverlay();
         return;
       }
       const bmp = await createImageBitmap(blob);
@@ -369,6 +371,7 @@ export class VDesktopPanel {
       }
       this.currentBitmap = bmp;
       this._unavailable = false;
+      this._hideEmptyOverlay();
       // b1 #2（大脑 50bee53c19f6 段 D）：帧槽每帧更新 + 成功时间戳（#3 灰点依据）
       if (this.statusFrameEl) this.statusFrameEl.textContent = `帧 OK ${this.frameW}x${this.frameH}`;
       this.lastOkFrameTs = Date.now();
@@ -423,6 +426,63 @@ export class VDesktopPanel {
     setup();
   }
 
+  /** v0.2.4: an empty desktop (no live window) serves an all-black frame.
+   * Show an honest hint + a one-click "open notepad" button instead of a black
+   * rectangle. The user decides when to spawn a window (no auto-launch). */
+  private _showEmptyOverlay(): void {
+    this._markUnavailable();
+    if (this._emptyOverlayEl) return;
+    const ov = document.createElement("div");
+    Object.assign(ov.style, {
+      position: "absolute", inset: "0", display: "flex",
+      flexDirection: "column", alignItems: "center", justifyContent: "center",
+      gap: "10px", background: "rgba(10,10,10,.72)", zIndex: "15",
+      color: "#ccc", font: "13px/1.5 system-ui", pointerEvents: "auto",
+    } as CSSStyleDeclaration);
+    const hint = document.createElement("div");
+    hint.textContent = "桌面暂无活动窗口，画面为空";
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = "打开记事本";
+    Object.assign(btn.style, {
+      padding: "6px 16px", background: "#0a84ff", color: "#fff",
+      border: "none", borderRadius: "6px", cursor: "pointer",
+      font: "13px/1.4 system-ui",
+    } as CSSStyleDeclaration);
+    btn.addEventListener("click", () => void this._launchNotepad(btn));
+    ov.appendChild(hint);
+    ov.appendChild(btn);
+    this.container.appendChild(ov);
+    this._emptyOverlayEl = ov;
+  }
+
+  private _hideEmptyOverlay(): void {
+    if (!this._emptyOverlayEl) return;
+    try { this._emptyOverlayEl.remove(); } catch { /* already detached */ }
+    this._emptyOverlayEl = null;
+  }
+
+  private async _launchNotepad(btn: HTMLButtonElement): Promise<void> {
+    if (this._launchPending) return;
+    this._launchPending = true;
+    btn.disabled = true;
+    btn.textContent = "打开中…";
+    try {
+      const base = this.frameUrl.replace(/\/vdesk\/frame\/?$/, "");
+      const r = await fetch(base + "/vdesk/launch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ desktop: this.desktop, exe: "C:\\\\Windows\\\\System32\\\\notepad.exe" }),
+      });
+      btn.textContent = r.ok ? "已发送，稍候…" : "失败，重试";
+    } catch {
+      btn.textContent = "失败，重试";
+    } finally {
+      this._launchPending = false;
+      btn.disabled = false;
+    }
+  }
+
   private _markUnavailable(): void {
     const c = this.canvas;
     const ctx = this.ctx;
@@ -434,7 +494,7 @@ export class VDesktopPanel {
     ctx.fillRect(0, 0, Wc, Hc);
     ctx.fillStyle = '#888';
     ctx.font = '14px system-ui';
-    ctx.fillText('会话视觉不可用（DWM/桌面冻结）', 12, 24);
+    ctx.fillText('桌面暂无活动窗口', 12, 24);
   }
 
   private _redrawCurrent(): void {
