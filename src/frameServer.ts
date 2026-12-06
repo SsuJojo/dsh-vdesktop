@@ -274,6 +274,25 @@ export class FrameServer {
       res.end(JSON.stringify({ error: 'no frame on disk' }));
       return;
     }
+    // v0.2.4: some sidecars fail to flag a fully-black frame (result.black=false
+    // even for a 0,0,0-only image). A 1280x800 all-black PNG compresses to ~3KB;
+    // any real desktop frame is >8KB. Treat pathological tiny frames as black so
+    // the client can show "sleeping" and auto-revive instead of a black rectangle.
+    const tinyBlack = data.length < 8000 &&
+      (result.width ?? 0) >= 640 && (result.height ?? 0) >= 400;
+    if (tinyBlack) {
+      res.writeHead(204, {
+        ...cors,
+        'Cache-Control': 'no-store',
+        'X-Black': '1',
+        'X-Black-Reason': 'tiny_frame_suspected_black',
+        'X-Cursor-X': String(cursorInfo.x ?? -1),
+        'X-Cursor-Y': String(cursorInfo.y ?? -1),
+        'X-Cursor-Visible': cursorInfo.visible ? '1' : '0',
+      });
+      res.end();
+      return;
+    }
     const t = result.timing ?? {};
     res.writeHead(200, {
       ...cors,
