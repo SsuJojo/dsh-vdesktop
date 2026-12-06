@@ -92,8 +92,10 @@ export class FrameServer {
           reject(e);
         }
       });
-      // 0.2.1：默认只绑 127.0.0.1，避免同网段任意访问虚拟桌面画面/输入面。
-      // 需要 LAN 访问时显式配置 bindHost: '0.0.0.0'。
+      // 0.2.4：默认 127.0.0.1（本机安全）；配置 bindHost: '0.0.0.0'
+      // 可同时服务本机回环与 Tailscale/LAN 地址——面板用 location.hostname
+      // 拼帧地址，本机打开 (127.0.0.1) 与手机打开 (100.72.54.81) 需要同一
+      // 个帧端点都可达。只绑单个 IP 会让另一端黑屏 + "无虚拟桌面"。
       server.listen(port, this.bindHost); // 不写 host = 0.0.0.0 全接口（旧行为）
       server.once('listening', () => resolve(server));
     });
@@ -140,6 +142,9 @@ export class FrameServer {
         'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
         'Access-Control-Allow-Headers': 'Content-Type',
         'Access-Control-Max-Age': '600',
+        // Chrome Private Network Access: localhost 页面 fetch LAN/Tailscale
+        // 地址时需要此头，否则直接 Failed to fetch（面板黑屏）。
+        'Access-Control-Allow-Private-Network': 'true',
       });
       res.writeHead(204, cors);
       res.end();
