@@ -261,16 +261,22 @@ export function install(loader: {
                   ? `${location.protocol}//${location.hostname}:${info.port}`
                   : '';
 
-                return h(
-                  'div',
-                  {
-                    style: {
-                      position: 'fixed',
-                      inset: 0,
-                      pointerEvents: 'none',
-                      zIndex: 2147483000,
-                    },
-                  },
+                // v0.2.3: no virtual desktop -> nothing in the corner at all.
+                // Only render the toggle button / mini preview when at least
+                // one desktop exists (user: "没有虚拟桌面就不要显示小窗").
+                const hasDesktops = !!(info && info.desktops.length > 0);
+
+                return hasDesktops
+                  ? h(
+                      'div',
+                      {
+                        style: {
+                          position: 'fixed',
+                          inset: 0,
+                          pointerEvents: 'none',
+                          zIndex: 2147483000,
+                        },
+                      },
                   // v0.2.3: narrow viewport -> mini preview button (live frame thumbnail)
                   narrow
                     ? h(
@@ -458,7 +464,8 @@ export function install(loader: {
                         },
                       }),
                     ),
-                );
+                  )
+                  : null;
               },
             ),
           );
