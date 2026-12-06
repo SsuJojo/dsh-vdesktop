@@ -133,10 +133,14 @@ export function install(loader: {
                 const rootRef = React.useRef<HTMLElement | null>(null);
                 const panelRef = React.useRef<HTMLElement | null>(null);
                 const resizeHandleRef = React.useRef<HTMLElement | null>(null);
-                // v0.2.3: portrait / narrow viewport -> sidebar layout + mini preview
-                const [narrow, setNarrow] = React.useState(
-                  typeof window !== 'undefined' && window.innerWidth < 700,
+                // v0.2.4: detect touch/narrow devices reliably. On mobile WebUI
+                // without a viewport meta, window.innerWidth can report 980 even
+                // on a 393px phone, so combine coarse-pointer with screen width.
+                const _initNarrow = typeof window !== 'undefined' && (
+                  window.matchMedia('(pointer: coarse)').matches ||
+                  Math.min(window.innerWidth, window.screen?.width || 9999) < 700
                 );
+                const [narrow, setNarrow] = React.useState<boolean>(_initNarrow);
                 // mini preview refresh tick (only drives the small <img>, not the panel)
                 const [previewTick, setPreviewTick] = React.useState(0);
                 React.useEffect(() => {
@@ -146,14 +150,19 @@ export function install(loader: {
                 }, [narrow, open]);
                 React.useEffect(() => {
                   if (typeof window === 'undefined') return;
-                  const onResize = () => setNarrow(window.innerWidth < 700);
+                  const onResize = () => {
+                    const coarse = window.matchMedia('(pointer: coarse)').matches;
+                    const small = Math.min(window.innerWidth, window.screen?.width || 9999) < 700;
+                    setNarrow(coarse || small);
+                  };
                   window.addEventListener('resize', onResize);
                   onResize();
                   return () => window.removeEventListener('resize', onResize);
                 }, []);
 
                 React.useEffect(() => {
-                  if (!open) return;
+                  // v0.2.4: probe even while closed, so the corner mini preview
+                  // has a live frame URL from the first render onward.
                   let cancel = false;
                   const tick = () => {
                     void probeFrameServer().then((r) => {
@@ -176,7 +185,7 @@ export function install(loader: {
                     cancel = true;
                     window.clearInterval(timer);
                   };
-                }, [open, reprobe]); // eslint-disable-line react-hooks/exhaustive-deps
+                }, [reprobe]); // eslint-disable-line react-hooks/exhaustive-deps
 
                 // v0.2.3: keep the selection valid as desktops come and go.
                 React.useEffect(() => {
@@ -357,8 +366,10 @@ export function install(loader: {
                               position: 'fixed',
                               right: 24,
                               bottom: 64,
-                              width: 720,
-                              height: 480,
+                              width: 'min(720px, calc(100vw - 48px))',
+                              height: 'min(480px, calc(100vh - 96px))',
+                              maxWidth: 'calc(100vw - 48px)',
+                              maxHeight: 'calc(100vh - 96px)',
                               overflow: 'hidden',
                               border: '1px solid #444',
                               background: '#111',
