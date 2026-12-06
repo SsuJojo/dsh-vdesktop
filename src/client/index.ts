@@ -10,29 +10,65 @@ import { VDesktopPanel } from './VDesktopPanel.js';
 
 const FRAME_PORTS: number[] = Array.from({ length: 20 }, (_, i) => 8790 + i);
 
+/**
+ * FrameServer often binds to the Tailscale/LAN address even when the browser
+ * opens the WebUI via 127.0.0.1.  Probe every plausible host before giving up,
+ * otherwise the panel shows "无虚拟桌面" while the data plane is healthy.
+ */
+const FRAME_HOSTS: string[] = Array.from(new Set([
+  location.hostname,
+  '127.0.0.1',
+  'localhost',
+  '100.72.54.81',
+  'ssujo-pc.tail9d4df.ts.net',
+]));
+
 interface FrameInfo {
+  host: string;
   port: number;
   desktops: string[];
 }
 
+let cachedFrame: FrameInfo | null = null;
+
+async function probeOne(host: string, port: number, timeoutMs: number): Promise<string[] | null> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const r = await fetch(`${location.protocol}//${host}:${port}/vdesk/desktops`, {
+      cache: 'no-store',
+      signal: ctrl.signal,
+    });
+    if (!r.ok) return null;
+    const j = (await r.json()) as { desktops?: string[] };
+    return Array.isArray(j.desktops) ? j.desktops : [];
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function probeFrameServer(): Promise<FrameInfo | null> {
-  for (const port of FRAME_PORTS) {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 1500);
-    try {
-      const r = await fetch(`${location.protocol}//${location.hostname}:${port}/vdesk/desktops`, {
-        cache: 'no-store',
-        signal: ctrl.signal,
-      });
-      if (!r.ok) continue;
-      const j = (await r.json()) as { desktops?: string[] };
-      return { port, desktops: Array.isArray(j.desktops) ? j.desktops : [] };
-    } catch {
-      // 该端口无服务或超时，继续下一个
-    } finally {
-      clearTimeout(timer);
+  // Reuse the known-good endpoint first; only fall back to a full scan when it
+  // disappears (e.g. DSH restart moved the frame server to another port).
+  if (cachedFrame) {
+    const desktops = await probeOne(cachedFrame.host, cachedFrame.port, 1200);
+    if (desktops) {
+      cachedFrame = { ...cachedFrame, desktops };
+      return cachedFrame;
     }
   }
+  for (const port of FRAME_PORTS) {
+    for (const host of FRAME_HOSTS) {
+      const desktops = await probeOne(host, port, 900);
+      if (desktops) {
+        cachedFrame = { host, port, desktops };
+        return cachedFrame;
+      }
+    }
+  }
+  cachedFrame = null;
   return null;
 }
 
@@ -95,6 +131,24 @@ export function install(loader: {
                 const rootRef = React.useRef<HTMLElement | null>(null);
                 const panelRef = React.useRef<HTMLElement | null>(null);
                 const resizeHandleRef = React.useRef<HTMLElement | null>(null);
+                // v0.2.3: portrait / narrow viewport -> sidebar layout + mini preview
+                const [narrow, setNarrow] = React.useState(
+                  typeof window !== 'undefined' && window.innerWidth < 700,
+                );
+                // mini preview refresh tick (only drives the small <img>, not the panel)
+                const [previewTick, setPreviewTick] = React.useState(0);
+                React.useEffect(() => {
+                  if (!narrow || open) return;
+                  const timer = window.setInterval(() => setPreviewTick((n: number) => n + 1), 1200);
+                  return () => window.clearInterval(timer);
+                }, [narrow, open]);
+                React.useEffect(() => {
+                  if (typeof window === 'undefined') return;
+                  const onResize = () => setNarrow(window.innerWidth < 700);
+                  window.addEventListener('resize', onResize);
+                  onResize();
+                  return () => window.removeEventListener('resize', onResize);
+                }, []);
 
                 React.useEffect(() => {
                   if (!open) return;
@@ -105,7 +159,7 @@ export function install(loader: {
                       // v0.2.3: only replace info when the list actually changed,
                       // so the panel (mounted on `info`) is not torn down every poll.
                       setInfo((prev) => {
-                        if (prev && r && prev.port === r.port &&
+                        if (prev && r && prev.host === r.host && prev.port === r.port &&
                             prev.desktops.length === r.desktops.length &&
                             prev.desktops.every((d, i) => d === r.desktops[i])) {
                           return prev;
@@ -135,7 +189,7 @@ export function install(loader: {
                   if (!open || !info || !desktop) return;
                   const el = rootRef.current;
                   if (!el) return;
-                  const base = `${location.protocol}//${location.hostname}:${info.port}`;
+                  const base = `${location.protocol}//${info.host}:${info.port}`;
                   const panel = new VDesktopPanel(el, {
                     desktop,
                     frameUrl: `${base}/vdesk/frame`,
@@ -151,7 +205,7 @@ export function install(loader: {
                 // CSS resize:both 的原生 grip 被 canvas(absolute 100%) 覆盖，
                 // Chromium 不启动原生 resize → 右下角 18px 手柄 + setPointerCapture
                 React.useEffect(() => {
-                  if (!open) return;
+                  if (!open || narrow) return; // narrow: sidebar fills viewport, no resize grip
                   const handle = resizeHandleRef.current;
                   const panel = panelRef.current;
                   if (!handle || !panel) return;
@@ -200,7 +254,12 @@ export function install(loader: {
                     handle.removeEventListener('pointerup', onUp);
                     handle.removeEventListener('pointercancel', onUp);
                   };
-                }, [open]);
+                }, [open, narrow]);
+
+                // v0.2.3: base URL for mini preview (frame only, no input worker)
+                const previewBase = info
+                  ? `${location.protocol}//${location.hostname}:${info.port}`
+                  : '';
 
                 return h(
                   'div',
@@ -212,46 +271,97 @@ export function install(loader: {
                       zIndex: 2147483000,
                     },
                   },
-                  h(
-                    'button',
-                    {
-                      type: 'button',
-                      title: t('open'),
-                      onClick: () => setOpen((o: boolean) => !o),
-                      style: {
-                        position: 'fixed',
-                        right: 24,
-                        bottom: 24,
-                        pointerEvents: 'auto',
-                        padding: '8px 14px',
-                        background: '#1b1b1b',
-                        color: '#ddd',
-                        border: '1px solid #444',
-                        borderRadius: 6,
-                        cursor: 'pointer',
-                        font: '13px/1.4 system-ui',
-                      },
-                    },
-                    `🖥 ${t('toggle')}`,
-                  ),
+                  // v0.2.3: narrow viewport -> mini preview button (live frame thumbnail)
+                  narrow
+                    ? h(
+                        'button',
+                        {
+                          type: 'button',
+                          title: t('open'),
+                          onClick: () => setOpen((o: boolean) => !o),
+                          style: {
+                            position: 'fixed',
+                            right: 8,
+                            bottom: 76, // above the composer / keyboard-lift area
+                            width: 96,
+                            height: 64,
+                            padding: 0,
+                            pointerEvents: 'auto',
+                            background: '#000',
+                            border: '2px solid #0a84ff',
+                            borderRadius: 6,
+                            overflow: 'hidden',
+                            cursor: 'pointer',
+                            boxShadow: '0 2px 10px rgba(0,0,0,.6)',
+                          },
+                        },
+                        previewBase && desktop
+                          ? h('img', {
+                              src: `${previewBase}/vdesk/frame?desktop=${encodeURIComponent(desktop)}&t=${previewTick}`,
+                              alt: t('toggle'),
+                              style: { width: '100%', height: '100%', objectFit: 'cover', display: 'block' },
+                              onError: (e: { currentTarget: HTMLImageElement }) => {
+                                try { e.currentTarget.style.display = 'none'; } catch {}
+                              },
+                            })
+                          : h('span', { style: { color: '#ddd', fontSize: 11 } }, `🖥 ${t('toggle')}`),
+                      )
+                    : h(
+                        'button',
+                        {
+                          type: 'button',
+                          title: t('open'),
+                          onClick: () => setOpen((o: boolean) => !o),
+                          style: {
+                            position: 'fixed',
+                            right: 24,
+                            bottom: 24,
+                            pointerEvents: 'auto',
+                            padding: '8px 14px',
+                            background: '#1b1b1b',
+                            color: '#ddd',
+                            border: '1px solid #444',
+                            borderRadius: 6,
+                            cursor: 'pointer',
+                            font: '13px/1.4 system-ui',
+                          },
+                        },
+                        `🖥 ${t('toggle')}`,
+                      ),
                   open &&
                     h(
                       'div',
                       {
                         ref: panelRef as unknown as (el: HTMLElement | null) => void,
-                        style: {
-                          position: 'fixed',
-                          right: 24,
-                          bottom: 64,
-                          width: 720,
-                          height: 480,
-                          overflow: 'hidden',
-                          border: '1px solid #444',
-                          background: '#111',
-                          pointerEvents: 'auto',
-                          display: 'flex',
-                          flexDirection: 'column',
-                        },
+                        style: narrow
+                          ? {
+                              position: 'fixed',
+                              top: 0,
+                              right: 0,
+                              width: '100vw',
+                              height: '100dvh',
+                              maxHeight: '100dvh',
+                              overflow: 'hidden',
+                              borderLeft: '1px solid #444',
+                              background: '#111',
+                              pointerEvents: 'auto',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              zIndex: 2147483001,
+                            }
+                          : {
+                              position: 'fixed',
+                              right: 24,
+                              bottom: 64,
+                              width: 720,
+                              height: 480,
+                              overflow: 'hidden',
+                              border: '1px solid #444',
+                              background: '#111',
+                              pointerEvents: 'auto',
+                              display: 'flex',
+                              flexDirection: 'column',
+                            },
                       },
                       h(
                         'div',
@@ -331,7 +441,8 @@ export function install(loader: {
                       }),
                       // 自定义缩放手柄（大脑 20b070b78ff7：迁移左上角方便拖拽；
                       // 用户裁决：光标 nwse-resize；斜纹保持 315deg 原样式）
-                      h('div', {
+                      // resize grip only in desktop/wide mode
+                      !narrow && h('div', {
                         ref: resizeHandleRef as unknown as (el: HTMLElement | null) => void,
                         style: {
                           position: 'absolute',
