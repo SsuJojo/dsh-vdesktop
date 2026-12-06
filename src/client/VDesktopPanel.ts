@@ -653,7 +653,7 @@ export class VDesktopPanel {
       try {
         const cur = new URL(this.frameUrl);
         let tried = 0;
-        for (let port = 8790; port <= 8799 && tried < 3; port++) {
+        for (let port = 18790; port <= 18809 && tried < 3; port++) {
           if (String(port) === cur.port) continue;
           const altBase = `${cur.protocol}//${cur.hostname}:${port}`;
           const pac = new AbortController();

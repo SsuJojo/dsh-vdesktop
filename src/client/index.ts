@@ -4,11 +4,13 @@
  * 窗口模式最小版（大脑 209dcfd7f617 / f63445bf56e9）：
  * shell.overlay 浮动层：右下"虚拟桌面"按钮 → 可拖拽 resize 面板
  * （resize:both 浏览器原生）→ VDesktopPanel 低频 PNG 轮询宿主帧数据面。
- * 数据面端口探测：8790..8799 GET /vdesk/desktops（宿主启动时已 fail-fast 探测）。
+ * 数据面端口探测：18790..18809 GET /vdesk/desktops（宿主启动时已 fail-fast 探测）。
  */
 import { VDesktopPanel } from './VDesktopPanel.js';
 
-const FRAME_PORTS: number[] = Array.from({ length: 20 }, (_, i) => 8790 + i);
+/** Five-digit frame data plane ports; must match cordis.patch.yml framePort/framePortMax. */
+const FRAME_PORT_BASE = 18790;
+const FRAME_PORTS: number[] = Array.from({ length: 20 }, (_, i) => FRAME_PORT_BASE + i);
 
 /**
  * FrameServer often binds to the Tailscale/LAN address even when the browser
@@ -258,25 +260,21 @@ export function install(loader: {
 
                 // v0.2.3: base URL for mini preview (frame only, no input worker)
                 const previewBase = info
-                  ? `${location.protocol}//${location.hostname}:${info.port}`
+                  ? `${location.protocol}//${info.host}:${info.port}`
                   : '';
 
-                // v0.2.3: no virtual desktop -> nothing in the corner at all.
-                // Only render the toggle button / mini preview when at least
-                // one desktop exists (user: "没有虚拟桌面就不要显示小窗").
-                const hasDesktops = !!(info && info.desktops.length > 0);
-
-                return hasDesktops
-                  ? h(
-                      'div',
-                      {
-                        style: {
-                          position: 'fixed',
-                          inset: 0,
-                          pointerEvents: 'none',
-                          zIndex: 2147483000,
-                        },
-                      },
+                // 始终渲染切换按钮：探测是异步的，首帧 info 为空不代表没有桌面；
+                // 旧版 hasDesktops 三元会让按钮在探测到桌面前就不渲染，且不再回来。
+                return h(
+                  'div',
+                  {
+                    style: {
+                      position: 'fixed',
+                      inset: 0,
+                      pointerEvents: 'none',
+                      zIndex: 2147483000,
+                    },
+                  },
                   // v0.2.3: narrow viewport -> mini preview button (live frame thumbnail)
                   narrow
                     ? h(
@@ -464,8 +462,7 @@ export function install(loader: {
                         },
                       }),
                     ),
-                  )
-                  : null;
+                );
               },
             ),
           );
