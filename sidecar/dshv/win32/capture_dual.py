@@ -723,14 +723,68 @@ def _probe_rgb_small(max_dim: int = 320):
         except Exception:
             pass
 
-def _load_wallpaper_dib(vw: int, vh: int):
-    """M7（用户裁决：完整 Windows 桌面）：按会话壁纸设置生成满幅 BGRA 画布 DC。
+# ---- GDI+ wallpaper decode (no Pillow dependency in the sidecar runtime) ----
+# The managed sidecar Python has no Pillow, so the old Pillow-based loader always
+# returned None and left the "full desktop" canvas pure black. GDI+ ships with
+# Windows and decodes PNG/JPG/BMP via pure ctypes, so the wallpaper is always
+# present even on an empty virtual desktop (Doubao-style complete desktop).
+class _GdiplusStartupInput(ctypes.Structure):
+    _fields_ = [("GdiplusVersion", ctypes.c_uint32),
+                ("DebugEventCallback", ctypes.c_void_p),
+                ("SuppressBackgroundThread", c_int),
+                ("SuppressExternalCodecs", c_int)]
 
-    - 壁纸路径/缩放风格读 HKCU\\Control Panel\\Desktop（Wallpaper /
-      WallpaperStyle）；缺失时回落用户与 systemprofile 的 TransposedWallpaper.jpg。
-    - WallpaperStyle=3（Fit/适应）→ 居中黑边；其余（Fill/拉伸/覆盖）→ 满幅裁剪。
-    - Pillow 缺失或文件不可读 → 返回 None（画布维持黑底，行为同旧版）。
-    返回 (hdc, hbm) 或 None；调用方负责 DeleteObject(hbm)+DeleteDC(hdc)。
+_gp = None
+_gp_token = ctypes.c_ulonglong(0)
+_gp_lock = threading.Lock()
+_UNIT_PIXEL = 2
+_INTERP_HIGH_QUALITY_BICUBIC = 5
+
+def _gdiplus():
+    """Lazily initialise the process-wide GDI+ DLL with the ctypes prototypes we need."""
+    global _gp, _gp_token
+    with _gp_lock:
+        if _gp is None:
+            dll = ctypes.WinDLL("gdiplus.dll")
+            dll.GdiplusStartup.argtypes = [ctypes.POINTER(ctypes.c_ulonglong),
+                                           ctypes.POINTER(_GdiplusStartupInput),
+                                           ctypes.c_void_p]
+            dll.GdiplusStartup.restype = c_int
+            dll.GdipLoadImageFromFile.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(c_void_p)]
+            dll.GdipLoadImageFromFile.restype = c_int
+            dll.GdipGetImageWidth.argtypes = [c_void_p, ctypes.POINTER(c_uint)]
+            dll.GdipGetImageWidth.restype = c_int
+            dll.GdipGetImageHeight.argtypes = [c_void_p, ctypes.POINTER(c_uint)]
+            dll.GdipGetImageHeight.restype = c_int
+            dll.GdipCreateFromHDC.argtypes = [HDC, ctypes.POINTER(c_void_p)]
+            dll.GdipCreateFromHDC.restype = c_int
+            dll.GdipSetInterpolationMode.argtypes = [c_void_p, c_int]
+            dll.GdipSetInterpolationMode.restype = c_int
+            dll.GdipDrawImageRectRectI.argtypes = [
+                c_void_p, c_void_p, c_int, c_int, c_int, c_int,
+                c_int, c_int, c_int, c_int, c_uint, c_void_p, c_void_p, c_void_p]
+            dll.GdipDrawImageRectRectI.restype = c_int
+            dll.GdipDeleteGraphics.argtypes = [c_void_p]
+            dll.GdipDeleteGraphics.restype = c_int
+            dll.GdipDisposeImage.argtypes = [c_void_p]
+            dll.GdipDisposeImage.restype = c_int
+            si = _GdiplusStartupInput()
+            si.GdiplusVersion = 1
+            st = dll.GdiplusStartup(byref(_gp_token), byref(si), None)
+            if st != 0:
+                raise OSError("GdiplusStartup failed: status=%d" % st)
+            _gp = dll
+        return _gp
+
+
+def _load_wallpaper_dib(vw: int, vh: int):
+    """Compose the session wallpaper into a full-size top-down BGRA DIB via GDI+.
+
+    Reads HKCU\\Control Panel\\Desktop (Wallpaper / WallpaperStyle / TileWallpaper)
+    and falls back to the standard TransposedWallpaper.jpg locations. Scaling
+    follows the Windows styles: Fill (10, default here), Fit (3/6), Stretch (2),
+    Center (0), Tile (TileWallpaper=1), Span (22, approximated as Fill).
+    Returns (hdc, hbm) or None; caller frees with DeleteObject + DeleteDC.
     """
     import winreg
 
@@ -746,51 +800,72 @@ def _load_wallpaper_dib(vw: int, vh: int):
     wp = _read_val(r"Control Panel\Desktop", "Wallpaper")
     if wp:
         candidates.append(wp)
-    import os as _os
-    for base in (_os.environ.get("USERPROFILE"),
+    for base in (os.environ.get("USERPROFILE"),
                  r"C:\Windows\System32\config\systemprofile"):
         if base:
-            candidates.append(_os.path.join(
+            candidates.append(os.path.join(
                 base, "AppData", "Roaming", "Microsoft", "Windows",
                 "Themes", "TransposedWallpaper.jpg"))
-    style = _read_val(r"Control Panel\Desktop", "WallpaperStyle")
     try:
-        style = int(style) if style is not None else None
+        style = int(_read_val(r"Control Panel\Desktop", "WallpaperStyle") or 10)
     except Exception:
-        style = None
+        style = 10
+    tile = str(_read_val(r"Control Panel\Desktop", "TileWallpaper") or "0") == "1"
 
-    if not _HAS_PIL:
-        return None
+    gp = _gdiplus()
     for path in candidates:
-        if not path or not _os.path.isfile(path):
+        if not path or not os.path.isfile(path):
+            continue
+        img = c_void_p()
+        if gp.GdipLoadImageFromFile(path, byref(img)) != 0:
             continue
         try:
-            img = _PILImage.open(path).convert("RGB")
-        except Exception:
-            continue
-        try:
-            if style == 3:  # Fit：等比缩放 + 居中黑边
-                img2 = img.copy()
-                img2.thumbnail((vw, vh), _PILImage.BILINEAR)
-                canvas = _PILImage.new("RGB", (vw, vh), (0, 0, 0))
-                canvas.paste(img2, ((vw - img2.width) // 2,
-                                    (vh - img2.height) // 2))
-            else:  # Fill/拉伸/覆盖：满幅裁剪
-                sw, sh = img.size
-                s = max(vw / float(sw), vh / float(sh))
-                nw, nh = max(1, int(sw * s)), max(1, int(sh * s))
-                img2 = img.resize((nw, nh), _PILImage.BILINEAR)
-                x0 = (nw - vw) // 2
-                y0 = (nh - vh) // 2
-                canvas = img2.crop((x0, y0, x0 + vw, y0 + vh))
-            raw = canvas.convert("RGBA").tobytes("raw", "BGRA")
-        except Exception:
-            continue
-        try:
-            hdc, hbm, _ppv = _create_dib_from_raw(vw, vh, raw)
+            iw, ih = c_uint(), c_uint()
+            if gp.GdipGetImageWidth(img, byref(iw)) != 0 or \
+                    gp.GdipGetImageHeight(img, byref(ih)) != 0:
+                continue
+            iw, ih = iw.value, ih.value
+            if iw <= 0 or ih <= 0:
+                continue
+            hdc, hbm, ppv = _create_dib(vw, vh)
+            # Clear to opaque black so Fit/Center letterbox bands are black.
+            ctypes.memset(ppv, 0, vw * vh * 4)
+            gfx = c_void_p()
+            if gp.GdipCreateFromHDC(hdc, byref(gfx)) != 0:
+                gdi32.DeleteObject(hbm)
+                gdi32.DeleteDC(hdc)
+                continue
+            try:
+                gp.GdipSetInterpolationMode(gfx, _INTERP_HIGH_QUALITY_BICUBIC)
+                if tile:
+                    for y in range(0, vh, ih):
+                        for x in range(0, vw, iw):
+                            gp.GdipDrawImageRectRectI(
+                                gfx, img, x, y, iw, ih, 0, 0, iw, ih,
+                                _UNIT_PIXEL, None, None, None)
+                else:
+                    if style == 2:  # Stretch
+                        dw, dh = vw, vh
+                    elif style in (3, 6):  # Fit: contain, centred, black bars
+                        s = min(vw / float(iw), vh / float(ih))
+                        dw, dh = int(iw * s), int(ih * s)
+                    elif style == 0:  # Center: native size, black bars
+                        dw, dh = iw, ih
+                    else:  # Fill (10) / Span (22): cover, centred crop
+                        s = max(vw / float(iw), vh / float(ih))
+                        dw, dh = int(iw * s) + 1, int(ih * s) + 1
+                    dx, dy = (vw - dw) // 2, (vh - dh) // 2
+                    gp.GdipDrawImageRectRectI(
+                        gfx, img, dx, dy, dw, dh, 0, 0, iw, ih,
+                        _UNIT_PIXEL, None, None, None)
+            finally:
+                gp.GdipDeleteGraphics(gfx)
             return (hdc, hbm)
         except Exception:
             continue
+        finally:
+            if img.value:
+                gp.GdipDisposeImage(img)
     return None
 
 
