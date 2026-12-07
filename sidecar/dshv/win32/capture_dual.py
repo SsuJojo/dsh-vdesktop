@@ -10,9 +10,9 @@
   窗口截图通道产出的是 DWM 最后一次合成快照，之后内容变化不再产生新帧。
 - 具体表现：首次捕获能得到"窗口已绘制"的完整帧；此后对窗口的任何内容变化
   （SetWindowTextW 输入、标题改动、菜单展开）都不会刷新该快照。
-- 用户态 API 无法唤醒：实测 PrintWindow(PW_RENDERFULLCONTENT)、WM_PRINT、
-  RedrawWindow(RDW_INVALIDATE|RDW_UPDATENOW)、InvalidateRect + UpdateWindow、
-  WM_PAINT 六种机制在空闲会话下对非前台桌面窗口全部无效。
+- 注（v0.2.4 复核）：以下结论仅在 RDP 空闲会话成立；本机 console 活跃会话实测
+  PrintWindow(PW_RENDERFULLCONTENT) 逐窗口合成是 LIVE 的（改文字后像素变化）。
+  真正的黑帧来源是「桌面里没有窗口」+ display 兜底把纯黑图误报为好帧。
 - 原始窗口 DC（GetWindowDC / GetDC(Edit)）在空闲会话下返回"首绘前"黑帧，
   比 PrintWindow 更差，不可作为替代通道。
 - 影响：e2e 中模型看到的截图是第一帧快照，不是实时状态。视觉验证不可靠。
@@ -1120,8 +1120,18 @@ def _cold_capture(out_path, max_long_edge, fmt, quality, region,
             except OSError:
                 disp["bytes"] = 0
             disp["channel"] = "display"
-            disp["black"] = False
-            disp["black_info"] = {"black": False, "reason": "display_fallback"}
+            # v0.2.4: on a non-input HDESK the DISPLAY surface is empty, so
+            # BitBlt yields an all-black bitmap. capture_desktop now reports
+            # real blackness; do NOT hardcode False, or the panel shows a
+            # forever-black frame that the client cannot detect/recover from.
+            _dbi = disp.get("blackInfo") or {}
+            disp["black"] = bool(disp.get("black", False))
+            disp["black_info"] = {"black": disp["black"],
+                                  "reason": ("display_fallback_black" if disp["black"]
+                                             else "display_fallback"),
+                                  "mean": _dbi.get("mean"),
+                                  "std": _dbi.get("std"),
+                                  "dark_ratio": _dbi.get("dark_ratio")}
             disp["captureMs"] = capture_ms
             disp["heartbeatMs"] = heartbeat_ms
             return disp

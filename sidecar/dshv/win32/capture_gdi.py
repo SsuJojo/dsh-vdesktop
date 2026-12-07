@@ -321,6 +321,7 @@ def capture_zoom_desktop(out_path: str, region, scale: float = 2.0,
     finally:
         gdi32.DeleteDC(dc)
     _encode(buf, dw, dh, out_path, fmt, quality)
+    _bi = _judge_black(buf, dw, dh)
     return {
         "imagePath": os.path.abspath(out_path),
         "width": dw,
@@ -329,6 +330,41 @@ def capture_zoom_desktop(out_path: str, region, scale: float = 2.0,
         "scale": round(scale, 3),
     }
 
+
+def _judge_black(buf, w: int, h: int) -> dict:
+    """Sample a 64x64 grid from a top-down 24bpp buffer; BGR order is fine
+    for luminance (all-zero stays all-zero). Returns {black, mean, std, dark_ratio}.
+
+    v0.2.4: the display-DC fallback used to be reported as a GOOD frame
+    unconditionally. On a non-input HDESK the DISPLAY surface is empty and
+    BitBlt yields an all-black bitmap, so that lie produced forever-black
+    panels. Report the truth so callers can fall back / show a hint.
+    """
+    if w <= 0 or h <= 0:
+        return {"black": True, "mean": 0.0, "std": 0.0, "dark_ratio": 1.0}
+    sx = max(1, w // 64)
+    sy = max(1, h // 64)
+    n = 0; s = 0.0; s2 = 0.0; dark = 0
+    raw = bytes(buf)
+    need = w * h * 3
+    if len(raw) < need:
+        return {"black": True, "mean": 0.0, "std": 0.0, "dark_ratio": 1.0}
+    for y in range(0, h, sy):
+        base = y * w
+        for x in range(0, w, sx):
+            i = (base + x) * 3
+            r = raw[i]; g = raw[i + 1]; b = raw[i + 2]
+            L = 0.299 * r + 0.587 * g + 0.114 * b
+            s += L; s2 += L * L
+            if L < 8: dark += 1
+            n += 1
+    if n == 0:
+        return {"black": True, "mean": 0.0, "std": 0.0, "dark_ratio": 1.0}
+    mean = s / n
+    std = max(0.0, s2 / n - mean * mean) ** 0.5
+    dr = dark / n
+    black = (mean < 5.0 and std < 2.0) or (dr > 0.99)
+    return {"black": black, "mean": mean, "std": std, "dark_ratio": dr}
 
 def capture_desktop(
     out_path: str,
@@ -384,6 +420,7 @@ def capture_desktop(
         gdi32.DeleteDC(dc)
 
     _encode(buf, dw, dh, out_path, fmt, quality)
+    _bi = _judge_black(buf, dw, dh)
     return {
         "imagePath": os.path.abspath(out_path),
         "width": dw,
@@ -392,4 +429,7 @@ def capture_desktop(
         "sourceHeight": h,
         "scale": round(scale, 6),
         "origin": [x, y],
+        # v0.2.4: real blackness (was hardcoded False by the caller before)
+        "black": _bi["black"],
+        "blackInfo": _bi,
     }
