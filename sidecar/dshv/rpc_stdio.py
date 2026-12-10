@@ -2219,6 +2219,9 @@ def serve() -> int:
     # 届时 EnumWindows 枚举到的将是 vdesk 的窗，基线会污染。
     # 值经 create/close 响应回传（stdout 是 RPC 通道，不另打日志防污染）。
     _capture_primary_shell_pids()
+    # v0.2.5: cache the Default desktop taskbar HWND while we are still on it,
+    # so full-desktop frames can composite a real taskbar layer (Doubao parity).
+    cap.remember_primary_taskbar()
     for line in sys.stdin:
         line = line.strip()
         if line.startswith("\ufeff"):

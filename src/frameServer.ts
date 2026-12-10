@@ -207,7 +207,8 @@ export class FrameServer {
     // desktop 名 slug：防路径穿越；resolve 后校验仍在帧目录下
     const slug = desktop.replace(/[^A-Za-z0-9._-]/g, '_');
     const dirResolved = path.resolve(this.frameDir);
-    const out = path.resolve(dirResolved, `vdesk-${slug}.png`);
+    const fmt = url.searchParams.get('fmt') === 'png' ? 'png' : 'jpeg';
+    const out = path.resolve(dirResolved, `vdesk-${slug}.${fmt === 'png' ? 'png' : 'jpg'}`);
     if (!out.startsWith(dirResolved)) {
       res.writeHead(400, { ...cors, 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'bad desktop slug' }));
@@ -231,11 +232,15 @@ export class FrameServer {
         cursorInfo = { x: c.x, y: c.y, visible: c.visible !== false };
       }
     } catch { /* old sidecar without capture.cursor — hide cursor */ }
+    // v0.2.5: default to JPEG for live frames. The sidecar's GDI+ encoder
+    // produces a 1280x800 frame in ~14 ms (PNG ~60 ms); a still/screenshot can
+    // still request ?fmt=png for lossless output.
     try {
       result = await this.supervisor.call<typeof result>('capture.shot', {
         desktop,
         out,
-        fmt: 'png',
+        fmt,
+        quality: 80,
         maxLongEdge: 1280,
         // M7（用户裁决）：完整 Windows 桌面（壁纸+任务栏）为默认帧；
         // 旧行为可用 ?channel=printwindow 请求
@@ -296,7 +301,7 @@ export class FrameServer {
     const t = result.timing ?? {};
     res.writeHead(200, {
       ...cors,
-      'Content-Type': 'image/png',
+      'Content-Type': fmt === 'png' ? 'image/png' : 'image/jpeg',
       'Content-Length': data.length,
       'Cache-Control': 'no-store',
       'X-Frame-Width': String(result.width ?? 0),

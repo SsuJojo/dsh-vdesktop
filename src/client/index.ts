@@ -58,20 +58,35 @@ async function probeFrameServer(): Promise<FrameInfo | null> {
     const desktops = await probeOne(cachedFrame.host, cachedFrame.port, 1200);
     if (desktops) {
       cachedFrame = { ...cachedFrame, desktops };
+      // v0.2.5: keep using the cached endpoint only while it still owns
+      // desktops; otherwise rescan so a second DSH session whose sidecar has
+      // the desktops can win (each session spawns its own sidecar + port).
+      if (desktops.length > 0) return cachedFrame;
+    }
+  }
+  // v0.2.5: scan every candidate instead of stopping at the first responder.
+  // Several DSH sessions each run a sidecar on their own port; the first to
+  // answer may own zero desktops while a later one owns the desktop the user
+  // is looking at. Prefer an endpoint that has desktops; fall back to the
+  // first responder only when none do (so "no desktops" stays honest).
+  let firstResponder: FrameInfo | null = null;
+  // Probe every candidate concurrently: a serial scan could take 20 ports x
+  // hosts x 900 ms when most ports are closed.
+  const candidates = FRAME_PORTS.flatMap((port) => FRAME_HOSTS.map((host) => ({ host, port })));
+  const results = await Promise.all(candidates.map((c) => probeOne(c.host, c.port, 700)));
+  for (let i = 0; i < candidates.length; i++) {
+    const desktops = results[i];
+    if (!desktops) continue;
+    const { host, port } = candidates[i];
+    const info: FrameInfo = { host, port, desktops };
+    if (desktops.length > 0) {
+      cachedFrame = info;
       return cachedFrame;
     }
+    if (!firstResponder) firstResponder = info;
   }
-  for (const port of FRAME_PORTS) {
-    for (const host of FRAME_HOSTS) {
-      const desktops = await probeOne(host, port, 900);
-      if (desktops) {
-        cachedFrame = { host, port, desktops };
-        return cachedFrame;
-      }
-    }
-  }
-  cachedFrame = null;
-  return null;
+  cachedFrame = firstResponder;
+  return cachedFrame;
 }
 
 interface PluginCtx {
@@ -130,6 +145,9 @@ export function install(loader: {
                 const [info, setInfo] = React.useState<FrameInfo | null>(null);
                 const [desktop, setDesktop] = React.useState('');
                 const [reprobe, setReprobe] = React.useState(0);
+                // v0.2.5: true once the first probe finishes. Until then show no
+                // corner UI, so an async probe race cannot flash a black square.
+                const [probed, setProbed] = React.useState(false);
                 const rootRef = React.useRef<HTMLElement | null>(null);
                 const panelRef = React.useRef<HTMLElement | null>(null);
                 const resizeHandleRef = React.useRef<HTMLElement | null>(null);
@@ -167,6 +185,7 @@ export function install(loader: {
                   const tick = () => {
                     void probeFrameServer().then((r) => {
                       if (cancel) return;
+                      setProbed(true);
                       // v0.2.3: only replace info when the list actually changed,
                       // so the panel (mounted on `info`) is not torn down every poll.
                       setInfo((prev) => {
@@ -195,6 +214,12 @@ export function install(loader: {
                   }
                 }, [info, desktop]);
 
+                // v0.2.5: if the last desktop disappears, close the panel so no
+                // empty black surface lingers in the corner.
+                React.useEffect(() => {
+                  if (probed && (!info || info.desktops.length === 0) && open) setOpen(false);
+                }, [probed, info, open]);
+
                 // 面板挂载/销毁（StrictMode 双重 effect 安全：start/destroy 幂等）
                 React.useEffect(() => {
                   if (!open || !info || !desktop) return;
@@ -206,7 +231,6 @@ export function install(loader: {
                     frameUrl: `${base}/vdesk/frame`,
                     inputUrl: `${base}/vdesk/input`,
                     scaleMode: 'contain',
-                    pollMinMs: 200,
                   });
                   panel.start();
                   return () => panel.destroy();
@@ -272,8 +296,12 @@ export function install(loader: {
                   ? `${location.protocol}//${info.host}:${info.port}`
                   : '';
 
-                // 始终渲染切换按钮：探测是异步的，首帧 info 为空不代表没有桌面；
-                // 旧版 hasDesktops 三元会让按钮在探测到桌面前就不渲染，且不再回来。
+                // v0.2.5 (user rule): no virtual desktops => nothing at all in the
+                // bottom-right corner (no black square, no empty panel). The probe
+                // still runs in the effect above, so a desktop created later appears
+                // on the next 3s poll; probed avoids the old async-revert race.
+                if (!probed || !info || info.desktops.length === 0) return null;
+
                 return h(
                   'div',
                   {

@@ -73,7 +73,8 @@ export class VDesktopPanel {
     this.frameUrl = opts.frameUrl || '/vdesk/frame';
     this.inputUrl = opts.inputUrl || '/vdesk/input';
     this.scaleMode = opts.scaleMode || 'contain';
-    this.pollMinMs = opts.pollMinMs || 200;
+    // v0.2.5: sidecar frames now take ~15-60 ms (GDI+ JPEG), so poll faster.
+    this.pollMinMs = opts.pollMinMs ?? 80;
     this._build();
     this._buildStatusPills();
     this._buildInputBar();
@@ -329,8 +330,9 @@ export class VDesktopPanel {
       // 204 先于 resp.ok 判断（大脑原版）
       if (resp.status === 204) {
         this._unavailable = true;
-        this._showEmptyOverlay();
-        if (this.statusFrameEl) this.statusFrameEl.textContent = '204 空桌面';
+        const reason = resp.headers.get('X-Black-Reason') || '';
+        this._showEmptyOverlay(reason);
+        if (this.statusFrameEl) this.statusFrameEl.textContent = `画面不可用${reason ? `：${reason}` : ''}`;
         return;
       }
       if (!resp.ok) {
@@ -362,7 +364,7 @@ export class VDesktopPanel {
       // Detect by size so the panel shows an honest status instead of a black rectangle.
       if (blob.size < 8000 && this.frameW >= 640 && this.frameH >= 400) {
         this._unavailable = true;
-        this._showEmptyOverlay();
+        this._showEmptyOverlay('empty_frame');
         return;
       }
       const bmp = await createImageBitmap(blob);
@@ -426,12 +428,18 @@ export class VDesktopPanel {
     setup();
   }
 
-  /** v0.2.4: an empty desktop (no live window) serves an all-black frame.
-   * Show an honest hint + a one-click "open notepad" button instead of a black
-   * rectangle. The user decides when to spawn a window (no auto-launch). */
-  private _showEmptyOverlay(): void {
+  /** v0.2.5: the wallpaper is always composited, so a 204/black frame now means
+   * the sidecar could not capture the desktop at all (DWM surface unavailable,
+   * desktop closed, sidecar restarted). Show an honest hint with the reason
+   * plus "retry"; "open notepad" remains as a way to put a window on a desktop
+   * whose capture is otherwise stuck. The user decides — no auto-launch. */
+  private _showEmptyOverlay(reason?: string): void {
     this._markUnavailable();
-    if (this._emptyOverlayEl) return;
+    if (this._emptyOverlayEl) {
+      const hint = this._emptyOverlayEl.querySelector('.vdesk-hint');
+      if (hint) hint.textContent = this._unavailableHint(reason);
+      return;
+    }
     const ov = document.createElement("div");
     Object.assign(ov.style, {
       position: "absolute", inset: "0", display: "flex",
@@ -440,7 +448,23 @@ export class VDesktopPanel {
       color: "#ccc", font: "13px/1.5 system-ui", pointerEvents: "auto",
     } as CSSStyleDeclaration);
     const hint = document.createElement("div");
-    hint.textContent = "桌面暂无活动窗口，画面为空";
+    hint.className = "vdesk-hint";
+    hint.textContent = this._unavailableHint(reason);
+    const row = document.createElement("div");
+    Object.assign(row.style, { display: "flex", gap: "8px" } as CSSStyleDeclaration);
+    const retry = document.createElement("button");
+    retry.type = "button";
+    retry.textContent = "重试";
+    Object.assign(retry.style, {
+      padding: "6px 16px", background: "#444", color: "#fff",
+      border: "none", borderRadius: "6px", cursor: "pointer",
+      font: "13px/1.4 system-ui",
+    } as CSSStyleDeclaration);
+    retry.addEventListener("click", () => {
+      this._hideEmptyOverlay();
+      this._unavailable = false;
+      void this._fetchOne();
+    });
     const btn = document.createElement("button");
     btn.type = "button";
     btn.textContent = "打开记事本";
@@ -450,12 +474,30 @@ export class VDesktopPanel {
       font: "13px/1.4 system-ui",
     } as CSSStyleDeclaration);
     btn.addEventListener("click", () => void this._launchNotepad(btn));
+    row.appendChild(retry);
+    row.appendChild(btn);
     ov.appendChild(hint);
-    ov.appendChild(btn);
+    ov.appendChild(row);
     this.container.appendChild(ov);
     this._emptyOverlayEl = ov;
   }
 
+  private _unavailableHint(reason?: string): string {
+    switch (reason) {
+      case 'session_visual_dead':
+      case 'revive_probe_still_black':
+      case 'printwindow_all_black_streak':
+        return "桌面画面暂时无法捕获（会话休眠）";
+      case 'display_fallback_black':
+      case 'display_fallback':
+        return "桌面画面暂时无法捕获（显示表面为空）";
+      case 'empty_desktop_no_windows':
+      case 'empty_frame':
+        return "桌面画面为空";
+      default:
+        return "桌面画面暂时无法捕获";
+    }
+  }
   private _hideEmptyOverlay(): void {
     if (!this._emptyOverlayEl) return;
     try { this._emptyOverlayEl.remove(); } catch { /* already detached */ }
@@ -494,7 +536,7 @@ export class VDesktopPanel {
     ctx.fillRect(0, 0, Wc, Hc);
     ctx.fillStyle = '#888';
     ctx.font = '14px system-ui';
-    ctx.fillText('桌面暂无活动窗口', 12, 24);
+    ctx.fillText('桌面画面暂时无法捕获', 12, 24);
   }
 
   private _redrawCurrent(): void {

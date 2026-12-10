@@ -123,6 +123,9 @@
   默认绑 `127.0.0.1`（安全），需要 LAN 访问时配置 `bindHost: '0.0.0.0'`；
   CORS 默认反射任意 http(s) origin 以兼容 DSH Web GUI 任意端口。
 - **DPI**：在 100% 缩放的 1920×1080 桌面实测（帧 1280×720 ← 源 1920×1080 线性映射）；其他缩放比未系统验证。
+- **完整桌面（v0.2.5，对标豆包）**：`channel=desktop`（默认）的帧始终合成会话壁纸（GDI+ 解码，无 Pillow 依赖），空桌面也有画面；底部叠加 Default 桌面的真实任务栏作为视觉层（点击仍路由到 vdesk 自己的任务栏动作）。帧率：GDI+ 原生缩放+编码，JPEG ~14 ms / PNG ~60 ms（1280×800），面板轮询 80 ms。
+- **桌面图标无法捕获（OS 限制，已实证）**：Win11 把图标列表在 DWM 桌面级合成，`SHELLDLL_DefView`/`SysListView32` 自身的表面只有壁纸（连 Default 桌面也一样），任何 `PrintWindow`/`BitBlt` 都拿不到图标；只有 DXGI/WGC 抓输入桌面才行，而那需要切前台。故帧里没有桌面图标，这是 OS 限制不是 bug。
+- **vdesk 自身任务栏渲染为黑**：非前台桌面上 Win11 任务栏是 DWM 合成的 XAML 表面，`PrintWindow` 返回纯黑；因此用 Default 桌面任务栏替代显示。
 
 ## 0.2.1 修复记录
 

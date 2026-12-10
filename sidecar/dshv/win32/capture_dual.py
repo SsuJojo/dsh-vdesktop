@@ -110,6 +110,10 @@ def _set_proto():
     gdi32.BitBlt.argtypes = [HDC, c_int, c_int, c_int, c_int, HDC, c_int, c_int, DWORD]
     gdi32.DeleteObject.argtypes = [c_void_p]
     gdi32.DeleteDC.argtypes = [HDC]
+    # v0.2.5: handles are pointer-sized on x64; the default c_int restype
+    # truncated GetCurrentObject and made GdipCreateBitmapFromHBITMAP fail.
+    gdi32.GetCurrentObject.restype = c_void_p
+    gdi32.GetCurrentObject.argtypes = [HDC, c_int]
 
 _set_proto()
 
@@ -143,6 +147,60 @@ def _class_name(hwnd) -> str:
     buf = ctypes.create_unicode_buffer(256)
     user32.GetClassNameW(hwnd, buf, 256)
     return buf.value
+
+
+# ---- primary (Default desktop) taskbar layer --------------------------------
+# The Default desktop's Shell_TrayWnd captures correctly via PrintWindow even
+# when the calling thread is attached to another desktop (PrintWindow is keyed by
+# HWND, not by the caller's desktop). We cache the HWND once from the Default
+# desktop and composite it at the bottom of every full-desktop frame.
+_PRIMARY_TRAY_HWND = None
+_PRIMARY_TRAY_LOCK = threading.Lock()
+
+
+def remember_primary_taskbar():
+    """Call once while the calling thread is still on the Default desktop."""
+    global _PRIMARY_TRAY_HWND
+    try:
+        h = user32.FindWindowW("Shell_TrayWnd", None)
+        if h:
+            with _PRIMARY_TRAY_LOCK:
+                _PRIMARY_TRAY_HWND = h
+    except Exception:
+        pass
+    return _PRIMARY_TRAY_HWND
+
+
+def _composite_primary_taskbar(hdc_canvas, vw, vh, vx, vy):
+    """Blit the Default desktop's taskbar onto the bottom of the composed canvas.
+    Returns True when something was drawn."""
+    global _PRIMARY_TRAY_HWND
+    with _PRIMARY_TRAY_LOCK:
+        hwnd = _PRIMARY_TRAY_HWND
+    if not hwnd or not user32.IsWindow(hwnd):
+        return False
+    r = RECT()
+    if not user32.GetWindowRect(hwnd, byref(r)):
+        return False
+    w = r.right - r.left
+    h = r.bottom - r.top
+    if w <= 0 or h <= 0:
+        return False
+    hdc_t, hbm_t, ppv_t = _create_dib(w, h)
+    try:
+        ctypes.memset(ppv_t, 0, w * h * 4)
+        if not user32.PrintWindow(hwnd, hdc_t, PW_RENDERFULLCONTENT):
+            return False
+        # Align to the bottom edge of the virtual screen (taskbar may sit on any
+        # monitor edge; we only handle the common bottom-docked case).
+        y = vh - h
+        x = 0
+        gdi32.BitBlt(hdc_canvas, x, y, min(w, vw), min(h, vh),
+                     hdc_t, 0, 0, SRCCOPY)
+        return True
+    finally:
+        gdi32.DeleteObject(hbm_t)
+        gdi32.DeleteDC(hdc_t)
 
 def _scale_rgb(rgb_bytes, src_w, src_h, max_long_edge):
     """缩放 RGB bytes 到 max_long_edge 约束。
@@ -869,6 +927,235 @@ def _load_wallpaper_dib(vw: int, vh: int):
     return None
 
 
+# ---- wallpaper canvas cache -------------------------------------------------
+# Decoding the session wallpaper (a multi-megabyte PNG) through GDI+ on every
+# frame cost ~120 ms and dominated the empty-desktop frame time. Cache one
+# composed canvas per (size, source, style) key; the cache owns the handles and
+# callers only BitBlt from it, never free it. Invalidated when the wallpaper
+# file, its mtime, the style, or the desktop size changes.
+_WP_CANVAS_LOCK = threading.Lock()
+_WP_CANVAS = None  # {"key": tuple, "hdc": int, "hbm": int}
+
+
+def _wallpaper_signature(vw: int, vh: int):
+    """Return the cache key for the current wallpaper settings, or None."""
+    import winreg
+
+    def _read_val(subkey, name):
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, subkey) as k:
+                v, _ = winreg.QueryValueEx(k, name)
+                return v
+        except Exception:
+            return None
+
+    wp = _read_val(r"Control Panel\Desktop", "Wallpaper")
+    style = _read_val(r"Control Panel\Desktop", "WallpaperStyle")
+    tile = _read_val(r"Control Panel\Desktop", "TileWallpaper")
+    mtime = None
+    if wp:
+        try:
+            mtime = int(os.path.getmtime(wp))
+        except OSError:
+            mtime = None
+    return (int(vw), int(vh), str(wp), str(style), str(tile), mtime)
+
+
+def invalidate_wallpaper_cache():
+    """Drop the cached wallpaper canvas (resolution / settings changed)."""
+    global _WP_CANVAS
+    with _WP_CANVAS_LOCK:
+        c = _WP_CANVAS
+        _WP_CANVAS = None
+    if c:
+        try:
+            gdi32.DeleteObject(c["hbm"])
+            gdi32.DeleteDC(c["hdc"])
+        except Exception:
+            pass
+
+
+def _wallpaper_canvas(vw: int, vh: int):
+    """Cached full-size wallpaper DC (read-only for callers) or None."""
+    global _WP_CANVAS
+    key = _wallpaper_signature(vw, vh)
+    if key is None:
+        return None
+    with _WP_CANVAS_LOCK:
+        c = _WP_CANVAS
+        if c is not None and c["key"] == key:
+            return c["hdc"]
+        _WP_CANVAS = None
+    if c:
+        try:
+            gdi32.DeleteObject(c["hbm"])
+            gdi32.DeleteDC(c["hdc"])
+        except Exception:
+            pass
+    built = _load_wallpaper_dib(vw, vh)
+    if built is None:
+        return None
+    with _WP_CANVAS_LOCK:
+        # Another thread may have built the same key meanwhile; keep theirs.
+        if _WP_CANVAS is not None and _WP_CANVAS["key"] == key:
+            try:
+                gdi32.DeleteObject(built[1])
+                gdi32.DeleteDC(built[0])
+            except Exception:
+                pass
+            return _WP_CANVAS["hdc"]
+        _WP_CANVAS = {"key": key, "hdc": built[0], "hbm": built[1]}
+        return built[0]
+
+
+# ---- native GDI+ scale + encode (v0.2.5 frame-rate fix) --------------------
+# Without Pillow the pure-Python pipeline cost ~170 ms to downscale a frame and
+# ~16 ms for PNG (JPEG was a 39 s pure-Python DCT). GDI+ does the same in C:
+# GdipDrawImageRectRectI (HQ bicubic) ~4 ms + GdipSaveImageToFile ~6-10 ms.
+class _GpGuid(ctypes.Structure):
+    _fields_ = [("D1", c_uint), ("D2", ctypes.c_ushort), ("D3", ctypes.c_ushort),
+                ("D4", ctypes.c_ubyte * 8)]
+
+
+class _GpImageCodecInfo(ctypes.Structure):
+    # Gdipluscodec.h order: Clsid, FormatID, CodecName, DllName,
+    # FormatDescription, FilenameExtension, MimeType, Flags, Version,
+    # SigCount, SigSize, SigPattern, SigMask  (FilenameExtension is easy to miss)
+    _fields_ = [("Clsid", _GpGuid), ("FormatID", _GpGuid), ("CodecName", ctypes.c_wchar_p),
+                ("DllName", ctypes.c_wchar_p), ("FormatDescription", ctypes.c_wchar_p),
+                ("FilenameExtension", ctypes.c_wchar_p), ("MimeType", ctypes.c_wchar_p),
+                ("Flags", c_uint), ("Version", c_uint), ("SigCount", c_uint),
+                ("SigSize", c_uint), ("SigPattern", c_void_p), ("SigMask", c_void_p)]
+
+
+_GP_CODECS = None
+_GP_CODECS_LOCK = threading.Lock()
+
+
+def _gp_codecs():
+    """{mime: Clsid} for the built-in GDI+ encoders, discovered once."""
+    global _GP_CODECS
+    with _GP_CODECS_LOCK:
+        if _GP_CODECS is not None:
+            return _GP_CODECS
+        gp = _gdiplus()
+        gp.GdipGetImageEncodersSize.argtypes = [ctypes.POINTER(c_uint), ctypes.POINTER(c_uint)]
+        gp.GdipGetImageEncodersSize.restype = c_int
+        gp.GdipGetImageEncoders.argtypes = [c_uint, c_uint, c_void_p]
+        gp.GdipGetImageEncoders.restype = c_int
+        n, sz = c_uint(), c_uint()
+        if gp.GdipGetImageEncodersSize(byref(n), byref(sz)) != 0 or not n.value:
+            return {}
+        buf = ctypes.create_string_buffer(sz.value)
+        if gp.GdipGetImageEncoders(n.value, sz.value, buf) != 0:
+            return {}
+        arr = ctypes.cast(buf, ctypes.POINTER(_GpImageCodecInfo))
+        out = {}
+        for i in range(n.value):
+            mt = arr[i].MimeType
+            if mt:
+                out[mt] = _GpGuid.from_buffer_copy(arr[i].Clsid)
+        _GP_CODECS = out
+        return out
+
+
+def _gp_scale_encode(hdc_src, vw, vh, out_path, max_long_edge, fmt, quality, hbm_src=None):
+    """Scale the composed canvas DIB with GDI+ and write it as PNG/JPEG.
+
+    Returns (ow, oh, hdc_scaled, hbm_scaled, rgb_small) where the scaled 24bpp
+    DIB (owned by caller; free with DeleteObject/DeleteDC) is reused for the
+    black-frame check, or None when GDI+ cannot do it so the caller falls back
+    to the pure-Python path. ``hbm_src`` is the canvas HBITMAP when known.
+    """
+    gp = _gdiplus()
+    gp.GdipCreateBitmapFromHBITMAP.argtypes = [HBITMAP, ctypes.c_void_p, ctypes.POINTER(c_void_p)]
+    gp.GdipCreateBitmapFromHBITMAP.restype = c_int
+    gp.GdipSaveImageToFile.argtypes = [c_void_p, ctypes.c_wchar_p, ctypes.POINTER(_GpGuid), c_void_p]
+    gp.GdipSaveImageToFile.restype = c_int
+    mime = "image/png" if fmt == "png" else "image/jpeg"
+    codecs = _gp_codecs()
+    if mime not in codecs:
+        return None
+    long_edge = max(vw, vh)
+    scale = 1.0 if long_edge <= max_long_edge else max_long_edge / float(long_edge)
+    ow = max(1, int(vw * scale))
+    oh = max(1, int(vh * scale))
+    # Source HBITMAP: caller passes the canvas bitmap when known; otherwise
+    # look it up (GetCurrentObject is pointer-sized, see _set_proto).
+    OBJ_BITMAP = 6
+    if not hbm_src:
+        hbm_src = gdi32.GetCurrentObject(hdc_src, OBJ_BITMAP)
+    src = c_void_p()
+    if not hbm_src or gp.GdipCreateBitmapFromHBITMAP(HBITMAP(hbm_src), None, byref(src)) != 0:
+        return None
+    hdc_s, hbm_s, ppv_s, stride_s = _create_dib24(ow, oh)
+    # 24bpp dest keeps the saved PNG/JPEG a plain RGB image (no alpha channel).
+    gfx = c_void_p()
+    try:
+        if gp.GdipCreateFromHDC(hdc_s, byref(gfx)) != 0:
+            gdi32.DeleteObject(hbm_s); gdi32.DeleteDC(hdc_s)
+            return None
+        try:
+            gp.GdipSetInterpolationMode(gfx, _INTERP_HIGH_QUALITY_BICUBIC)
+            if gp.GdipDrawImageRectRectI(gfx, src, 0, 0, ow, oh, 0, 0, vw, vh,
+                                         _UNIT_PIXEL, None, None, None) != 0:
+                gdi32.DeleteObject(hbm_s); gdi32.DeleteDC(hdc_s)
+                return None
+        finally:
+            gp.GdipDeleteGraphics(gfx)
+        dst = c_void_p()
+        if gp.GdipCreateBitmapFromHBITMAP(HBITMAP(hbm_s), None, byref(dst)) != 0:
+            gdi32.DeleteObject(hbm_s); gdi32.DeleteDC(hdc_s)
+            return None
+        try:
+            st = gp.GdipSaveImageToFile(dst, out_path, byref(codecs[mime]), None)
+        finally:
+            gp.GdipDisposeImage(dst)
+        if st != 0 or not os.path.isfile(out_path):
+            gdi32.DeleteObject(hbm_s); gdi32.DeleteDC(hdc_s)
+            return None
+        # black check on the scaled pixels (24bpp DIB rows are 4-byte aligned)
+        raw_s = ctypes.string_at(ppv_s, stride_s * oh)
+        rgb_small = _bgr_rows_to_rgb(raw_s, stride_s, ow, oh)
+        return (ow, oh, hdc_s, hbm_s, rgb_small)
+    finally:
+        gp.GdipDisposeImage(src)
+
+
+def _create_dib24(w: int, h: int):
+    """24bpp top-down DIB; returns (hdc, hbm, ppv, stride) with stride = ((w*3+3)//4)*4."""
+    bmi = BITMAPINFO()
+    bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+    bmi.bmiHeader.biWidth = w
+    bmi.bmiHeader.biHeight = -h
+    bmi.bmiHeader.biPlanes = 1
+    bmi.bmiHeader.biBitCount = 24
+    bmi.bmiHeader.biCompression = BI_RGB
+    ppv = c_void_p()
+    hdc = gdi32.CreateCompatibleDC(None)
+    hbm = gdi32.CreateDIBSection(hdc, byref(bmi), DIB_RGB_COLORS, byref(ppv), None, 0)
+    if not hbm:
+        gdi32.DeleteDC(hdc)
+        raise OSError(f"CreateDIBSection(24bpp) failed: {kernel32.GetLastError()}")
+    gdi32.SelectObject(hdc, hbm)
+    stride = ((w * 3 + 3) // 4) * 4
+    return hdc, hbm, ppv, stride
+
+
+def _bgr_rows_to_rgb(raw: bytes, stride: int, w: int, h: int) -> bytes:
+    """24bpp BGR rows with padding -> packed RGB top-down."""
+    out = bytearray(w * h * 3)
+    for y in range(h):
+        ro = y * stride
+        po = y * w * 3
+        out[po:po + w * 3] = raw[ro:ro + w * 3]
+    # swap R/B in place via slicing
+    b = out[0::3]; r = out[2::3]
+    out[0::3] = r
+    out[2::3] = b
+    return bytes(out)
+
+
 def _create_dib_from_raw(w: int, h: int, raw_bgra: bytes):
     """把 BGRA raw bytes 装进 32bpp top-down DIB，返回 (hdc, hbm, ppv)。"""
     bmi = BITMAPINFO()
@@ -907,17 +1194,15 @@ def capture_printwindow(out_path, max_long_edge=1280, fmt="jpeg", quality=80,
         raise OSError(f"bad virtual screen {vx},{vy},{vw},{vh}")
     hdc_canvas, hbm_canvas, ppv_canvas = _create_dib(vw, vh)
     wallpaper_dc = None
-    wallpaper_bm = None
     if full_desktop:
         try:
-            wp = _load_wallpaper_dib(vw, vh)
-            if wp is not None:
-                wallpaper_dc, wallpaper_bm = wp
+            # Cached, read-only canvas owned by _wallpaper_canvas(); never freed here.
+            wallpaper_dc = _wallpaper_canvas(vw, vh)
+            if wallpaper_dc is not None:
                 gdi32.BitBlt(hdc_canvas, 0, 0, vw, vh,
                              wallpaper_dc, 0, 0, SRCCOPY)
         except Exception:
             wallpaper_dc = None
-            wallpaper_bm = None
 
     # 过滤规则：可见、尺寸 >0、非 Progman/WorkerW、非 2x2 心跳；
     # M7：full_desktop 时纳入 Shell_TrayWnd（任务栏）
@@ -934,7 +1219,15 @@ def capture_printwindow(out_path, max_long_edge=1280, fmt="jpeg", quality=80,
         cls = _class_name(hwnd)
         if cls in ("Progman", "WorkerW"):
             return None
-        if not full_desktop and cls == "Shell_TrayWnd":
+        # v0.2.5: skip Shell_TrayWnd entirely — the vdesk's own tray renders black
+        # via PrintWindow on a non-foreground desktop, and full_desktop composites
+        # the Default desktop's real taskbar instead (see _composite_primary_taskbar).
+        if cls == "Shell_TrayWnd":
+            return None
+        # IME/UAC overlay helpers render as black squares on a non-foreground
+        # desktop; they carry no content worth showing.
+        if cls in ("UAC_InputIndicatorOverlayWnd", "UAC Input Indicator",
+                   "MSCTFIME UI", "IME", "CiceroUIWndFrame"):
             return None
         if w <= 4 and h <= 4:
             return None
@@ -956,6 +1249,24 @@ def capture_printwindow(out_path, max_long_edge=1280, fmt="jpeg", quality=80,
     _tk["enum"] = time.monotonic()
 
     try:
+        # Desktop icons: verified 2026-12-07 that Win11 composites the icon list
+        # at desktop level, so SHELLDLL_DefView's own surface never contains the
+        # icons (PrintWindow returns wallpaper-only or opaque black depending on
+        # DWM timing). Compositing it would risk painting black over our wallpaper,
+        # so we keep the deterministic GDI+ wallpaper and skip the DefView layer.
+
+        # v0.2.5 (Doubao parity): taskbar. The vdesk's own explorer taskbar is a
+        # DWM-composed XAML surface that renders black via PrintWindow on a
+        # non-foreground desktop (verified). The Default desktop's taskbar does
+        # capture correctly, so composite it as a visual layer at the bottom of
+        # the frame — the desktop now looks complete (wallpaper + taskbar) while
+        # clicks keep routing to the vdesk's own taskbar actions.
+        if full_desktop:
+            try:
+                _composite_primary_taskbar(hdc_canvas, vw, vh, vx, vy)
+            except Exception:
+                pass
+
         for hwnd, r, cls in reversed(hwnds):  # EnumWindows 是顶→底，反向即底→顶
             ww = r.right - r.left
             wh = r.bottom - r.top
@@ -974,22 +1285,55 @@ def capture_printwindow(out_path, max_long_edge=1280, fmt="jpeg", quality=80,
                 gdi32.DeleteDC(hdc_w)
 
         _tk["pw"] = time.monotonic()
-        raw = ctypes.string_at(ppv_canvas, vw * vh * 4)
+        # v0.2.5: native GDI+ scale+encode straight from the composed canvas.
+        # Falls back to the pure-Python pipeline if GDI+ is unavailable.
+        _native = None
+        try:
+            _native = _gp_scale_encode(hdc_canvas, vw, vh, out_path, max_long_edge, fmt, quality,
+                                       hbm_src=hbm_canvas)
+        except Exception:
+            _native = None
         _tk["compose"] = time.monotonic()
-        rgb = _bgra_to_rgb(raw, vw, vh)
+        if _native is None:
+            raw = ctypes.string_at(ppv_canvas, vw * vh * 4)
+            rgb = _bgra_to_rgb(raw, vw, vh)
     finally:
         gdi32.DeleteObject(hbm_canvas)
         gdi32.DeleteDC(hdc_canvas)
-        if wallpaper_bm is not None:
-            try:
-                gdi32.DeleteObject(wallpaper_bm)
-            except Exception:
-                pass
-        if wallpaper_dc is not None:
-            try:
-                gdi32.DeleteDC(wallpaper_dc)
-            except Exception:
-                pass
+        # wallpaper_dc belongs to the cache; it must not be deleted here.
+
+    if _native is not None:
+        ow, oh, hdc_s, hbm_s, rgb_small = _native
+        try:
+            black_info = is_black_frame(rgb_small, ow, oh)
+        finally:
+            gdi32.DeleteObject(hbm_s)
+            gdi32.DeleteDC(hdc_s)
+        _tk["bgra"] = _tk["scale"] = time.monotonic()
+        _tk["encode"] = time.monotonic()
+        scale = ow / float(vw)
+        _perf = {
+            "enum_ms": int((_tk.get("enum", _t0) - _t0) * 1000),
+            "pw_ms": int((_tk.get("pw", _t0) - _t0) * 1000),
+            "compose_ms": int((_tk.get("compose", _t0) - _t0) * 1000),
+            "bgra_ms": int((_tk.get("bgra", _t0) - _t0) * 1000),
+            "scale_ms": int((_tk.get("scale", _t0) - _t0) * 1000),
+            "encode_ms": int((_tk.get("encode", _t0) - _t0) * 1000),
+            "total_ms": int((time.monotonic() - _t0) * 1000),
+            "pipeline": "gdiplus",
+        }
+        return {
+            "imagePath": out_path,
+            "bytes": os.path.getsize(out_path) if os.path.exists(out_path) else 0,
+            "width": ow, "height": oh,
+            "sourceWidth": vw, "sourceHeight": vh,
+            "scale": scale,
+            "origin": [vx, vy],
+            "channel": "desktop" if full_desktop else "printwindow",
+            "black": bool(black_info["black"]),
+            "black_info": black_info,
+            "perf": _perf,
+        }
 
     _tk["bgra"] = time.monotonic()
     # 缩放 + 编码
@@ -1015,6 +1359,7 @@ def capture_printwindow(out_path, max_long_edge=1280, fmt="jpeg", quality=80,
         "scale_ms": int((_tk.get("scale", _t0) - _t0) * 1000),
         "encode_ms": int((_tk.get("encode", _t0) - _t0) * 1000),
         "total_ms": int((time.monotonic() - _t0) * 1000),
+        "pipeline": "python",
     }
     return {
         "imagePath": out_path,
