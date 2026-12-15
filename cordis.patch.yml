@@ -9,7 +9,8 @@
         sidecarArgs: ['-m', 'dshv', '--rpc', 'stdio']
         sidecarCwd: 'C:\Users\SsuJo_\Documents\GitHub\dsh-vdesktop\sidecar'
         callTimeoutMs: 60000
-        framePort: 8790
-        framePortMax: 8809
+        framePort: 18790
+        framePortMax: 18809
         webOrigin: '*'
-        bindHost: '127.0.0.1'
+        # 与本机 profile 覆盖保持一致：8790 段被别的进程占用，帧服务改用五位端口段。
+        bindHost: '0.0.0.0'

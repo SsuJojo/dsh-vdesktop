@@ -161,11 +161,13 @@ export function install(loader: {
                 const [narrow, setNarrow] = React.useState<boolean>(_initNarrow);
                 // mini preview refresh tick (only drives the small <img>, not the panel)
                 const [previewTick, setPreviewTick] = React.useState(0);
+                // v0.2.6: thumbnail shows on every viewport (not just narrow),
+                // so its live-frame tick must run on wide screens too.
                 React.useEffect(() => {
-                  if (!narrow || open) return;
+                  if (open) return;
                   const timer = window.setInterval(() => setPreviewTick((n: number) => n + 1), 1200);
                   return () => window.clearInterval(timer);
-                }, [narrow, open]);
+                }, [open]);
                 React.useEffect(() => {
                   if (typeof window === 'undefined') return;
                   const onResize = () => {
@@ -312,63 +314,43 @@ export function install(loader: {
                       zIndex: 2147483000,
                     },
                   },
-                  // v0.2.3: narrow viewport -> mini preview button (live frame thumbnail)
-                  narrow
-                    ? h(
-                        'button',
-                        {
-                          type: 'button',
-                          title: t('open'),
-                          onClick: () => setOpen((o: boolean) => !o),
-                          style: {
-                            position: 'fixed',
-                            right: 8,
-                            bottom: 76, // above the composer / keyboard-lift area
-                            width: 96,
-                            height: 64,
-                            padding: 0,
-                            pointerEvents: 'auto',
-                            background: '#000',
-                            border: '2px solid #0a84ff',
-                            borderRadius: 6,
-                            overflow: 'hidden',
-                            cursor: 'pointer',
-                            boxShadow: '0 2px 10px rgba(0,0,0,.6)',
+                  // v0.2.6: live-frame mini preview button on ALL viewports.
+                  // Previously only narrow/touch screens got a thumbnail; wide
+                  // screens got a plain text button. Keep one shared thumbnail
+                  // so the bottom-right always shows the desktop picture.
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      title: t('open'),
+                      onClick: () => setOpen((o: boolean) => !o),
+                      style: {
+                        position: 'fixed',
+                        right: narrow ? 8 : 24,
+                        bottom: narrow ? 76 : 24,
+                        width: 96,
+                        height: 64,
+                        padding: 0,
+                        pointerEvents: 'auto',
+                        background: '#000',
+                        border: '2px solid #0a84ff',
+                        borderRadius: 6,
+                        overflow: 'hidden',
+                        cursor: 'pointer',
+                        boxShadow: '0 2px 10px rgba(0,0,0,.6)',
+                      },
+                    },
+                    previewBase && desktop
+                      ? h('img', {
+                          src: `${previewBase}/vdesk/frame?desktop=${encodeURIComponent(desktop)}&t=${previewTick}`,
+                          alt: t('toggle'),
+                          style: { width: '100%', height: '100%', objectFit: 'cover', display: 'block' },
+                          onError: (e: { currentTarget: HTMLImageElement }) => {
+                            try { e.currentTarget.style.display = 'none'; } catch {}
                           },
-                        },
-                        previewBase && desktop
-                          ? h('img', {
-                              src: `${previewBase}/vdesk/frame?desktop=${encodeURIComponent(desktop)}&t=${previewTick}`,
-                              alt: t('toggle'),
-                              style: { width: '100%', height: '100%', objectFit: 'cover', display: 'block' },
-                              onError: (e: { currentTarget: HTMLImageElement }) => {
-                                try { e.currentTarget.style.display = 'none'; } catch {}
-                              },
-                            })
-                          : h('span', { style: { color: '#ddd', fontSize: 11 } }, `🖥 ${t('toggle')}`),
-                      )
-                    : h(
-                        'button',
-                        {
-                          type: 'button',
-                          title: t('open'),
-                          onClick: () => setOpen((o: boolean) => !o),
-                          style: {
-                            position: 'fixed',
-                            right: 24,
-                            bottom: 24,
-                            pointerEvents: 'auto',
-                            padding: '8px 14px',
-                            background: '#1b1b1b',
-                            color: '#ddd',
-                            border: '1px solid #444',
-                            borderRadius: 6,
-                            cursor: 'pointer',
-                            font: '13px/1.4 system-ui',
-                          },
-                        },
-                        `🖥 ${t('toggle')}`,
-                      ),
+                        })
+                      : h('span', { style: { color: '#ddd', fontSize: 11 } }, `🖥 ${t('toggle')}`),
+                  ),
                   open &&
                     h(
                       'div',
